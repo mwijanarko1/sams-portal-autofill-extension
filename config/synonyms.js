@@ -574,6 +574,8 @@ const AUTOCOMPLETE_KEY_MAP = {
   "tel": "phone",
   "street-address": "location",
   "address-line1": "location",
+  "address-line2": "addressLine2",
+  "address-line3": "addressLine3",
   "address-level2": "city",
   "address-level1": "state",
   "postal-code": "postcode",
@@ -603,12 +605,21 @@ const AUTOCOMPLETE_PURPOSES = new Set([
 const GENERIC_FIELDS = {
   title: { aliases: ["title", "salutation", "honorific", "title salutation"], controls: ["select"] },
   givenName: {
-    aliases: ["first name", "firstname", "fname", "given name", "given names", "givenname", "forename", "forenames", "legal first name"],
+    aliases: ["first name", "firstname", "fname", "given name", "given names", "givenname", "forename", "forenames", "legal first name",
+      "first name given name", "first given name", "given name forename 1"],
     controls: ["text"],
   },
   middleName: { aliases: ["middle name", "middle names", "middlename"], controls: ["text"] },
+  // An explicitly preferred given name. A bare nickname, display name or login name is not one.
+  // With no copied preferred name it takes the CRM's stored given name unchanged (fallbackKey).
+  preferredGivenName: {
+    aliases: ["preferred given forename", "preferred given name", "preferred forename", "preferred first name"],
+    controls: ["text"],
+    fallbackKey: "givenName",
+  },
   familyName: {
-    aliases: ["last name", "lastname", "lname", "surname", "family name", "familyname", "family name surname", "surname family name", "legal last name"],
+    aliases: ["last name", "lastname", "lname", "surname", "family name", "familyname", "family name surname", "surname family name", "legal last name",
+      "last name surname family name"],
     controls: ["text"],
   },
   dateOfBirth: { aliases: ["date of birth", "dob", "birth date", "birthdate", "dateofbirth"], controls: ["text", "date"] },
@@ -627,18 +638,31 @@ const GENERIC_FIELDS = {
   },
   phone: {
     aliases: ["phone", "phone number", "phonenumber", "telephone", "telephone number", "mobile", "mobile number",
-      "mobile phone", "mobile phone number", "mobile telephone", "mobile telephone number", "contact number"],
+      "mobile phone", "mobile phone number", "mobile telephone", "mobile telephone number", "contact number",
+      "personal mobile"],
+    controls: ["text"],
+    repeatable: true,
+  },
+  location: {
+    aliases: ["address", "address line 1", "address 1", "address line one", "address line1", "street address", "street address line 1",
+      "street", "street name", "first line of address", "address first line", "house number and street", "house no and street",
+      "street and house number", "home address"],
     controls: ["text"],
   },
-  location: { aliases: ["address", "address line 1", "address 1", "street address", "home address"], controls: ["text"] },
-  city: { aliases: ["city", "town", "town city", "city town", "town or city", "postal town"], controls: ["text"] },
+  // Further street lines. The CRM keeps one comma-joined street line; the engine splits it across
+  // the lines the page offers (see genericAddressMap).
+  addressLine2: { aliases: ["address line 2", "address 2", "address line two", "address line2", "street address line 2", "second line of address", "address second line"], controls: ["text"] },
+  addressLine3: { aliases: ["address line 3", "address 3", "address line three", "address line3", "street address line 3", "third line of address"], controls: ["text"] },
+  addressLine4: { aliases: ["address line 4", "address 4", "address line four", "address line4", "fourth line of address"], controls: ["text"] },
+  city: { aliases: ["city", "town", "town city", "city town", "town or city", "city or town", "postal town"], controls: ["text"] },
   state: { aliases: ["county", "state", "province", "region", "county state", "state province"], controls: ["select", "text"] },
   postcode: {
-    aliases: ["postcode", "post code", "postal code", "zip", "zip code", "zipcode", "postcode zip", "zip postcode", "zip postal code"],
+    aliases: ["postcode", "post code", "postal code", "zip", "zip code", "zipcode", "postcode zip", "zip postcode", "zip postal code", "post zip code"],
     controls: ["text"],
   },
-  countryName: { aliases: ["country", "country of residence", "home country"], controls: ["select", "text"] },
-  passportNumber: { aliases: ["passport number", "passport no", "passport"], controls: ["text"] },
+  countryName: { aliases: ["country", "country of residence", "home country", "country region", "country or region", "country or territory", "country territory", "current country", "country of current residence"], controls: ["select", "text"] },
+  permanentCountry: { aliases: ["country of permanent residence", "permanent country", "permanent residence country", "country of permanent address"], controls: ["select", "text"] },
+  passportNumber: { aliases: ["passport number", "passport no", "passport", "please enter your passport number"], controls: ["text"] },
 };
 
 // Words that put a control outside the applicant's own details. FIELD is checked against the
@@ -652,6 +676,58 @@ const GENERIC_BLOCKED = {
   section: /\b(sign in|log in|login|sign up|create an account|create account|register|registration|password|payment|billing|bank|card details|declaration|consent|signature|terms|privacy|referee|referees|reference|references|recommender|employer|employment|work experience|work history|emergency|next of kin|guardian|parent|sponsor|agent details|agent contact|agent information|agency|representative|education|qualification|qualifications|academic history|academic background|nominated|spouse|partner|dependants?|children)\b/,
   form: /\b(reset password|password reset|forgot password|recover(?:y|ing)?|send reset|sign in|log in|login|create an account|create account|register|registration|one time|otp|verification code)\b/,
 };
+
+// Controls a best guess never fills, whatever the CRM holds: credentials, payment, declarations and
+// consent, plus labels that name a different record than the applicant's own ("Previous surname").
+// A guess also never lands in a form with a password field or an auth/recovery purpose.
+const GENERIC_NEVER_GUESS = /\b(password|passcode|passphrase|pin|otp|one time|verification|security|username|user name|user id|login|log in|logon|sign in|signin|sign up|signup|captcha|memorable|secret|card|credit|debit|cvv|cvc|iban|swift|bic|sort code|bank|billing|shipping|payment|cardholder|declare|declaration|consent|agree|agreement|signature|sign|terms|privacy|confirm|accept|authori[sz]e|acknowledge)\b/;
+
+// A visible label naming another record of the same kind ("Previous surname", "Address line 2").
+const GENERIC_OTHER_RECORD = /\b(previous|former|maiden|alternative|alternate|other|additional|second|third|secondary|dual)\b/;
+
+// Day, month and year controls that make up one date, by the date's own label.
+const GENERIC_DATE_GROUPS = {
+  dateOfBirth: ["date of birth", "dob", "birth date", "birthdate", "your date of birth"],
+  passportIssueDate: ["passport issue date", "passport date of issue", "date of issue", "issue date", "passport issued", "date of passport issue", "date issued"],
+  passportExpiryDate: ["passport expiry date", "passport expiry", "passport expiration date", "date of expiry", "expiry date", "expiration date", "date of passport expiry", "valid until", "passport valid until"],
+  testDate: ["test date", "date of test", "english test date", "date taken", "date of english test"],
+  visaStartDate: ["visa start date", "visa issue date", "visa valid from"],
+  visaEndDate: ["visa end date", "visa expiry date", "visa expiry", "visa valid until"],
+};
+
+// Phrases for CRM keys with no synonyms of their own. A mapped portal brings these in per portal;
+// an unmapped page gets them here, so questions like "What is your country of birth?" can be read.
+const GENERIC_EXTRA_SYNONYMS = {
+  countryOfBirth: ["country of birth", "birth country", "country you were born in", "country where you were born", "born in"],
+  permanentCountry: ["country of permanent residence", "permanent residence country", "permanent country", "country of permanent address"],
+  passportIssueNation: ["passport country of issue", "passport issuing country", "country that issued your passport", "passport issued by", "country of issue"],
+};
+
+// Dates inside a record section (a qualification, a job), by the section and the date's own label.
+const GENERIC_SECTION_DATES = {
+  academic: {
+    studyStartYear: ["start date", "date started", "date from", "from", "study start date", "course start date", "start"],
+    studyEndYear: ["end date", "date to", "to", "date completed", "date completed expected completion", "completion date", "date of completion",
+      "expected completion date", "date awarded", "date of award", "finish date", "study end date", "course end date", "date finished", "completed"],
+  },
+  employment: {
+    cvWorkStartDate: ["start date", "date started", "date from", "from", "employment start date", "job start date", "start"],
+    cvWorkEndDate: ["end date", "date to", "to", "date left", "date finished", "employment end date", "job end date", "finish date", "leaving date", "end"],
+  },
+};
+// A CRM key the record lacks takes the first listed key that it has.
+const GENERIC_DATE_FALLBACK = {
+  studyEndYear: ["graduationYear"],
+};
+
+// A control that asks about someone other than the applicant takes only that person's CRM keys.
+// null means no CRM key answers it.
+const GENERIC_THIRD_PARTY = [
+  { field: /\b(referee|referees|reference|references|recommender)\b/, keys: /^cvReferee/ },
+  { field: /\b(emergency|next of kin|kin|nominated)\b/, keys: /^emergency/ },
+  { field: /\b(employer|employers)\b/, keys: /^(employer|cvCurrentEmployer)/ },
+  { field: /\b(guardian|parent|sponsor|agent|agency|counsell?or|advis[eo]r|spouse|partner|mother|father)\b/, keys: null },
+];
 
 // Exact normalized select aliases only (never fuzzy/substring). Each inner list is one meaning.
 const GENERIC_SELECT_EQUIV = {
@@ -678,6 +754,9 @@ const GENERIC_SELECT_EQUIV = {
     ["united arab emirates", "uae"],
   ],
 };
+
+// The permanent country answers a country list the same way the present one does.
+GENERIC_SELECT_EQUIV.permanentCountry = GENERIC_SELECT_EQUIV.countryName;
 
 // Countries for portal answers derived from nationality or residence. Each row is
 // "name|demonyms|other names", comma separated. A name or demonym shared by two rows
@@ -891,6 +970,6 @@ const EU_COUNTRIES = [
 
 globalThis.SAMS_SYNONYMS = {
   STOPWORDS, SYNONYM_MAP, AUTOCOMPLETE_KEY_MAP, AUTOCOMPLETE_PURPOSES,
-  GENERIC_FIELDS, GENERIC_BLOCKED, GENERIC_SELECT_EQUIV, COUNTRIES, EU_COUNTRIES,
+  GENERIC_FIELDS, GENERIC_BLOCKED, GENERIC_NEVER_GUESS, GENERIC_OTHER_RECORD, GENERIC_DATE_GROUPS, GENERIC_SECTION_DATES, GENERIC_DATE_FALLBACK, GENERIC_EXTRA_SYNONYMS, GENERIC_THIRD_PARTY, GENERIC_SELECT_EQUIV, COUNTRIES, EU_COUNTRIES,
 };
 }

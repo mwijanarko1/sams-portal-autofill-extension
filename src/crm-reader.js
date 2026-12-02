@@ -906,6 +906,7 @@ if (!globalThis.__SAMS_CRM_READER_LOADED__) {
   const CAMPORA_OUTPUT_KEYS = new Set([
     "studentId",
     "givenName",
+    "preferredGivenName",
     "familyName",
     "gender",
     "dateOfBirth",
@@ -1033,7 +1034,8 @@ if (!globalThis.__SAMS_CRM_READER_LOADED__) {
         nationality: "nationality",
         "marital status": "maritalStatus",
       }[label];
-      setField(fields, key, value);
+      const isPreferredName = SAMS_CRM_SOURCE.labels[label] === "preferredGivenName";
+      setField(fields, isPreferredName ? "preferredGivenName" : key, value);
     });
 
     // Funding "Status" is ambiguous between sponsor and self-funded state, so it

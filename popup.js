@@ -220,7 +220,7 @@ async function copyValue(button, value) {
 // Keys missing from this map fall into a trailing "Other" group so nothing is hidden.
 const FIELD_SECTIONS = [
   ["Lead details", ["studentId", "leadRef", "fileNumber", "counsellorName", "officeName", "studentPortalStatus", "connection", "subAgentReferral", "leadStatus", "channel", "registeredOn", "leadCreatedOn", "studentQuality", "studentQualitySummary"]],
-  ["Personal information", ["title", "givenName", "middleName", "familyName", "dateOfBirth", "gender", "nationality", "maritalStatus", "applicantOccupation", "funding", "selfFundedStatus", "selfFundedDetails", "studyBudget"]],
+  ["Personal information", ["title", "givenName", "preferredGivenName", "middleName", "familyName", "dateOfBirth", "gender", "nationality", "maritalStatus", "applicantOccupation", "funding", "selfFundedStatus", "selfFundedDetails", "studyBudget"]],
   ["Contact information", ["email", "phone", "whatsapp", "viber", "skypeId", "telegram", "lineId", "googleHangout", "facebook", "instagram", "twitter", "location", "city", "postcode", "countryName", "permanentAddress", "permanentCity", "permanentPostcode", "permanentCountry", "emergencyName", "emergencyRelationship", "emergencyPhone", "emergencyEmail"]],
   ["Education history", ["institutionName", "degree", "major", "grade", "graduationYear", "studyDates", "startDate", "endDate", "studyStartYear", "studyEndYear"]],
   ["Study gap", ["hasStudyGap", "studyGapInstitution", "studyGapType", "studyGapDates", "studyGapStartDate", "studyGapEndDate"]],
@@ -906,11 +906,14 @@ async function autofill() {
       setStatus("warning", `${result.filled.length} fields filled in ${reports.length} of ${outcomes.length} page frames. Some frames were not filled: review the whole page before continuing.${advanceNote}`);
       addList("Frames not filled", failures.map((failure) => `Frame ${failure.frameId}: ${failure.error}`));
     } else if (reports.some((report) => !report.mapping)) {
-      setStatus("success", `${result.filled.length} fields filled using shared matching for this website. Draft only: review every field, complete the rest, and submit it yourself.${advanceNote}`);
+      const guessed = result.filled.filter((item) => item.guessed).length;
+      const guessNote = guessed ? ` ${guessed} ${guessed === 1 ? "is a best guess" : "are best guesses"}, highlighted on the page: choose Yes or Remove next to each.` : "";
+      setStatus("success", `${result.filled.length} fields filled using shared matching for this website.${guessNote}${advanceNote}`);
     } else {
       setStatus("success", `${result.filled.length} fields filled.${advanceNote}`);
     }
-    addList("Filled", result.filled);
+    addList("Filled", result.filled.filter((item) => !item.guessed));
+    addList("Best guesses, confirm on the page", result.filled.filter((item) => item.guessed));
     addList("Skipped, already had a value", result.skippedExisting);
     addList("No CRM value", result.noCrmValue);
     addList("CRM fields not matched on this page", result.unmatched.map((item) => (typeof item === "string" ? fieldLabel(item) : item)));

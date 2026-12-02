@@ -6,6 +6,13 @@ var AUTOCOMPLETE_KEY_MAP = globalThis.SAMS_SYNONYMS.AUTOCOMPLETE_KEY_MAP;
 var AUTOCOMPLETE_PURPOSES = globalThis.SAMS_SYNONYMS.AUTOCOMPLETE_PURPOSES;
 var GENERIC_FIELDS = globalThis.SAMS_SYNONYMS.GENERIC_FIELDS;
 var GENERIC_BLOCKED = globalThis.SAMS_SYNONYMS.GENERIC_BLOCKED;
+var GENERIC_NEVER_GUESS = globalThis.SAMS_SYNONYMS.GENERIC_NEVER_GUESS;
+var GENERIC_OTHER_RECORD = globalThis.SAMS_SYNONYMS.GENERIC_OTHER_RECORD;
+var GENERIC_DATE_GROUPS = globalThis.SAMS_SYNONYMS.GENERIC_DATE_GROUPS || {};
+var GENERIC_EXTRA_SYNONYMS = globalThis.SAMS_SYNONYMS.GENERIC_EXTRA_SYNONYMS || {};
+var GENERIC_SECTION_DATES = globalThis.SAMS_SYNONYMS.GENERIC_SECTION_DATES || {};
+var GENERIC_DATE_FALLBACK = globalThis.SAMS_SYNONYMS.GENERIC_DATE_FALLBACK || {};
+var GENERIC_THIRD_PARTY = globalThis.SAMS_SYNONYMS.GENERIC_THIRD_PARTY || [];
 var GENERIC_SELECT_EQUIV = globalThis.SAMS_SYNONYMS.GENERIC_SELECT_EQUIV || {};
 var COUNTRIES = globalThis.SAMS_SYNONYMS.COUNTRIES || [];
 var EU_COUNTRIES = globalThis.SAMS_SYNONYMS.EU_COUNTRIES || [];
@@ -214,14 +221,34 @@ function isFillable(el) {
     if (el.matches && el.matches(":disabled")) return false;
   } catch (error) { /* non-DOM element */ }
   if (portalBlocks(el)) return false;
+  // Chosen's own filter box is part of the widget; the select it fronts is the control.
+  if (!ACTIVE_PORTAL && el.closest && el.closest(".chosen-container")) return false;
 
   var rect = el.getBoundingClientRect();
-  if (rect.width === 0 || rect.height === 0) return false;
+  if (rect.width === 0 || rect.height === 0) return !ACTIVE_PORTAL && !!shownChosenContainer(el);
 
   var style = window.getComputedStyle(el);
-  if (style.display === "none" || style.visibility === "hidden") return false;
+  if (style.display === "none" || style.visibility === "hidden") return !ACTIVE_PORTAL && !!shownChosenContainer(el);
 
   return true;
+}
+
+/** The visible Chosen widget that fronts a hidden select, or null. */
+function shownChosenContainer(el) {
+  if (!el || el.tagName !== "SELECT") return null;
+  var next = el.nextElementSibling;
+  var box = next && next.classList && next.classList.contains("chosen-container") ? next : null;
+  if (!box) return null;
+  var rect = box.getBoundingClientRect();
+  return rect.width > 0 && rect.height > 0 && window.getComputedStyle(box).display !== "none" ? box : null;
+}
+
+/** Ask a Chosen widget to redraw from its select, so the visible box shows the new choice. */
+function refreshChosenWidget(el) {
+  if (el && el.tagName === "SELECT" && el.nextElementSibling && el.nextElementSibling.classList &&
+      el.nextElementSibling.classList.contains("chosen-container")) {
+    el.dispatchEvent(new Event("chosen:updated", { bubbles: true }));
+  }
 }
 
 // ─── Label detection ────────────────────────────────────────────────────
@@ -1034,6 +1061,8 @@ function applySectionBoost(crmKey, section, score) {
  * @returns {number}
  */
 function matchScore(crmKey, fieldId, autocompleteValue, terminalToken, sectionKind) {
+  // Prevent the shared-only key from claiming legal given-name fields in heuristic scoring.
+  if (crmKey === "preferredGivenName") return 0;
   var nField = normalize(fieldId);
 
   // ── Reject empty or near-empty identifiers ───────────────────────
@@ -1852,6 +1881,7 @@ function applySelectOption(el, opt) {
     else el.value = opt.value;
     el.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
     el.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
+    refreshChosenWidget(el);
     try {
       var root = el.getRootNode && el.getRootNode();
       if (root && root.host) {
@@ -1996,7 +2026,9 @@ async function setElementValue(el, value, meta) {
     // Never fall through to the legacy fuzzy scorer.
     if (!ACTIVE_PORTAL) {
       var exactOpt = matchGenericSelectOption(el, value, crmKey, isPlaceholderOption);
-      return exactOpt ? applyGenericSelectOption(el, exactOpt) : false;
+      if (exactOpt) return applyGenericSelectOption(el, exactOpt);
+      // A best guess may take the closest option; the reviewer confirms or removes it.
+      if (!(meta && meta.guess)) return false;
     }
 
     var options = Array.from(el.options);
@@ -2236,6 +2268,26 @@ function expandComboboxCandidates(crmKey, value) {
     if (/unclassified/.test(n)) add("Unclassified");
     if (/aegrotat/.test(n)) add("Aegrotat");
     if (/commendation/.test(n)) add("Commendation");
+  }
+
+  // A degree or qualification names its level; portal lists name the level ("Bachelor's degree BA/BSC").
+  if (crmKey === "degree" || crmKey === "qualificationLevel" || crmKey === "qualificationType") {
+    var nd = normalize(v);
+    if (/\bbsc\b|\bba\b|\bbeng\b|\bbtech\b|\bb tech\b|\bllb\b|\bbcom\b|\bbba\b|\bbs\b|bachelor|undergrad|first degree/.test(nd)) {
+      ["Bachelor's degree", "Bachelors degree", "Bachelor's", "Bachelors", "Bachelor", "Undergraduate degree"].forEach(add);
+    }
+    if (/\bmsc\b|\bma\b|\bmba\b|\bmeng\b|\bmres\b|\bmtech\b|\bm tech\b|\bllm\b|\bmphil\b|master|postgrad/.test(nd)) {
+      ["Master's degree", "Masters degree", "Master's", "Masters", "Master", "Postgraduate degree"].forEach(add);
+    }
+    if (/\bphd\b|\bdphil\b|doctor/.test(nd)) ["Doctorate", "PhD", "Doctor of Philosophy"].forEach(add);
+    if (/foundation/.test(nd)) ["Foundation degree", "Foundation"].forEach(add);
+    if (/\bhnd\b|higher national diploma/.test(nd)) ["HND", "Higher National Diploma"].forEach(add);
+    if (/\bhnc\b|higher national certificate/.test(nd)) ["HNC", "Higher National Certificate"].forEach(add);
+    if (/a level|\ba2\b|advanced level/.test(nd)) ["A Level", "A Levels"].forEach(add);
+    if (/gcse|o level|ordinary level|\bssc\b|secondary school certificate/.test(nd)) ["GCSE", "General Certificate of Secondary Education", "O Level"].forEach(add);
+    if (/\bhsc\b|higher secondary|high school|intermediate/.test(nd)) ["High School Certificate", "Higher Secondary Certificate", "A Level"].forEach(add);
+    if (/diploma/.test(nd)) add("Diploma");
+    if (/certificate/.test(nd)) add("Certificate");
   }
 
   // Academic History "Qualification Level" ≠ step-1 "Highest Qualification"
@@ -3316,7 +3368,7 @@ function normalizeAddressText(fieldMap, mapped, everything) {
     // A portal that fills a missing present address from the permanent one consumes these keys too.
     var feeds = function (key) {
       var twin = Object.keys(PRESENT_FROM_PERMANENT).find(function (present) { return PRESENT_FROM_PERMANENT[present] === key; });
-      return isMapped(key) || Boolean(!kind.present && ACTIVE_PORTAL.permanentAddressFillsMissingPresent && twin && isMapped(twin));
+      return isMapped(key) || Boolean(!kind.present && ACTIVE_PORTAL && ACTIVE_PORTAL.permanentAddressFillsMissingPresent && twin && isMapped(twin));
     };
     var known = { city: crmText(fieldMap[kind.city]), postcode: crmText(fieldMap[kind.postcode]), country: crmText(fieldMap[kind.country]) };
     var peeled = peelAddress(text, known, { city: feeds(kind.city), postcode: feeds(kind.postcode), country: feeds(kind.country) });
@@ -3652,9 +3704,26 @@ function genericWords(text) {
     .trim();
 }
 
+/**
+ * The thing a label asks for, without the question around it: "What is your nationality (as stated
+ * on your passport)? *" is "nationality", "Please enter your passport number" is "passport number".
+ * Returns the label unchanged when stripping would leave nothing.
+ */
+function genericQuestionCore(label) {
+  var text = String(label || "").replace(/\([^)]*\)/g, " ").replace(/\*/g, " ").replace(/[?:]+\s*$/, "").trim();
+  var core = text
+    .replace(/^\s*(?:what|which)(?:'s|\s+is|\s+are)?\s+(?:your|the)\s+/i, "")
+    .replace(/^\s*(?:please\s+)?(?:enter|select|choose|provide|specify|state|give|confirm|tell us)\s+(?:your|the)\s+/i, "")
+    .replace(/^\s*(?:please\s+)?(?:enter|select|choose|provide|specify|state|give)\s+/i, "")
+    .replace(/\s+as (?:stated|shown|written|it appears) on\b.*$/i, "")
+    .trim();
+  return core || String(label || "");
+}
+
 /** "Your middle name(s) *" is "middle name". */
 function genericLabelWords(label) {
-  return genericWords(String(label || "").replace(/\([^)]*\)/g, " ").replace(/^\s*your\s+/i, ""));
+  // A trailing "search" or "lookup" names the picker button, not the question ("Country * search").
+  return genericWords(genericQuestionCore(label).replace(/\([^)]*\)/g, " ").replace(/^\s*your\s+/i, "")).replace(/ (search|lookup|look up)$/, "");
 }
 
 /** Last path segment of a name or id: "applicant[contact][email]" is "email". */
@@ -3688,7 +3757,7 @@ function genericControlKind(el) {
     /^(true|listbox|menu|dialog|grid|tree)$/i.test(el.getAttribute("aria-haspopup") || "")) return "";
   var type = (el.getAttribute("type") || "text").toLowerCase();
   if (type === "date") return "date";
-  return ["text", "email", "tel"].indexOf(type) >= 0 ? "text" : "";
+  return ["text", "email", "tel", "number", "url", "search"].indexOf(type) >= 0 ? "text" : "";
 }
 
 function genericHeadingRank(node) {
@@ -3741,9 +3810,14 @@ function genericHeadingAppliesTo(heading, el) {
  * sibling sections do not leak in once a same-or-higher heading closes them.
  */
 function genericHeadingContext(el) {
+  return genericHeadingStack(el).join(" ");
+}
+
+/** The enclosing outline headings of a control, outermost first. */
+function genericHeadingStack(el) {
   var doc = (el && el.ownerDocument) || document;
   var root = doc && doc.body;
-  if (!root || !el || (el.ownerDocument && el.ownerDocument !== doc)) return "";
+  if (!root || !el || (el.ownerDocument && el.ownerDocument !== doc)) return [];
   var stack = [];
   var nodes = root.querySelectorAll("h1, h2, h3, h4, h5, h6, [role='heading']");
   for (var i = 0; i < nodes.length; i++) {
@@ -3758,7 +3832,7 @@ function genericHeadingContext(el) {
     while (stack.length && stack[stack.length - 1].rank >= rank) stack.pop();
     stack.push({ rank: rank, text: node.textContent || "" });
   }
-  return stack.map(function (item) { return item.text; }).join(" ");
+  return stack.map(function (item) { return item.text; });
 }
 
 /** Form's own accessible name/metadata only (not inner section copy). */
@@ -3866,7 +3940,55 @@ function genericFieldKey(field) {
   var keys = [labelKey, GENERIC_ALIAS_KEYS[genericNameWords(el.name)], GENERIC_ALIAS_KEYS[genericNameWords(el.id)], autocomplete]
     .filter(Boolean);
   if (!keys.length || keys.some(function (key) { return key !== keys[0]; })) return "";
-  return GENERIC_FIELDS[keys[0]].controls.indexOf(kind) >= 0 ? keys[0] : "";
+  if (GENERIC_FIELDS[keys[0]].controls.indexOf(kind) < 0) return "";
+  return genericAddressKey(el, keys[0], label);
+}
+
+function genericAddressKind(text) {
+  var words = genericWords(text);
+  if (!/\baddress\b/.test(words)) return "";
+  // A question ("Do you want to add a Term Time Address?") asks about an address; it does not head one.
+  if (/\?\s*\*?\s*$/.test(String(text || "").trim())) return "";
+  if (/^(home|permanent) address$/.test(words)) return "home";
+  if (/^(present|current|correspondence|contact correspondence) address$/.test(words)) return "present";
+  return /\b(home|permanent|present|current|correspondence|term time|termtime|residential|mailing|previous|temporary)\b/.test(words)
+    ? "ambiguous" : "";
+}
+
+function genericAddressScope(el, label) {
+  var own = genericAddressKind(label);
+  var group = el.closest("fieldset");
+  var legend = group && Array.from(group.children).find(function (child) { return child.tagName === "LEGEND"; });
+  var section = legend ? genericAddressKind(legend.textContent) : "";
+  if (own && section && own !== section) return "ambiguous";
+  return own || section;
+}
+
+// Generic address keys that belong to one address, and the permanent key the Home address takes for each.
+var GENERIC_HOME_KEYS = Object.assign({}, PRESENT_FROM_PERMANENT, {
+  addressLine2: "permanentAddressLine2",
+  addressLine3: "permanentAddressLine3",
+  addressLine4: "permanentAddressLine4",
+});
+
+function genericAddressKey(el, key, label) {
+  if (key !== "state" && !GENERIC_HOME_KEYS[key]) return key;
+  var scope = genericAddressScope(el, label);
+  if (scope === "present") return key;
+  if (scope === "home") return GENERIC_HOME_KEYS[key] || "";
+  if (scope === "ambiguous") return "";
+  // The innermost enclosing heading that names an address owns the control: "Home Address" and
+  // "Term Time Address" sections of one page no longer block each other's fields.
+  var enclosing = genericHeadingStack(el);
+  for (var h = enclosing.length - 1; h >= 0; h--) {
+    var headingKind = genericAddressKind(enclosing[h]);
+    if (headingKind === "present") return key;
+    if (headingKind === "home") return GENERIC_HOME_KEYS[key] || "";
+    if (headingKind === "ambiguous") return "";
+  }
+  // Headings can flag an address distinction, but cannot assign an unowned control to a block.
+  var titles = (el.ownerDocument || document).querySelectorAll("legend, h1, h2, h3, h4, h5, h6, [role='heading']");
+  return Array.from(titles).some(function (title) { return genericAddressKind(title.textContent); }) ? "" : key;
 }
 
 /** How many live fillable controls currently classify as this CRM key. */
@@ -3878,6 +4000,31 @@ function countLiveGenericKey(key) {
     if (genericFieldKey(liveFieldMeta(live[i].element)) === key) count++;
   }
   return count;
+}
+
+/** A value every matching control may take: one phone number answers both a Telephone and a Mobile field. */
+function genericKeyRepeatable(key) {
+  return !!(GENERIC_FIELDS[key] && GENERIC_FIELDS[key].repeatable);
+}
+
+function genericCrmValue(fieldMap, key) {
+  var fallback = GENERIC_FIELDS[key]?.fallbackKey;
+  return String(fieldMap[key] || "").trim() || (fallback ? String(fieldMap[fallback] || "").trim() : "");
+}
+
+function genericExistingValue(el) {
+  if (el.tagName !== "SELECT" || el.selectedIndex < 0) return String(el.value || "").trim();
+  var option = el.options[el.selectedIndex];
+  var text = String(option.label || "").trim();
+  if (!el.multiple && el.selectedIndex === 0) {
+    if (!option.value && (!text || /^[-\u2012-\u2014]+$/.test(text))) return "";
+    var prompt = genericWords(text);
+    // The empty first option of a split date ("Day", "Month", "Year") is a prompt too.
+    if (!option.value && /^(day|month|year|dd|mm|yyyy|yy)$/.test(prompt)) return "";
+    if (/^(please )?(select|choose|pick)( (one|option|an option|from (the )?(list|options)|(a |the |your )?(title|gender|sex|nationality|country|country or region|state|county|province|region)))?$/.test(prompt)) return "";
+  }
+  // A real selected answer can have an empty submitted value.
+  return String(option.value || text).trim() || "Selected option";
 }
 
 function genericSelectNorm(text) {
@@ -3944,10 +4091,20 @@ function matchGenericSelectOption(el, value, crmKey, isPlaceholderOption) {
     submittedCounts[raw] = (submittedCounts[raw] || 0) + 1;
   }
   var matches = [];
+  var countryMatches = [];
+  // Any country in the shared table matches by meaning, so a list the equivalence groups never
+  // named still fills. Nationality lists may print demonyms ("British") instead of countries.
+  var countryKey = crmKey === "countryName" || crmKey === "permanentCountry" || crmKey === "nationality";
+  var wantedCountry = countryKey ? resolveCountry(value, crmKey === "nationality") : "";
   for (i = 0; i < el.options.length; i++) {
     var option = el.options[i];
     if (isPlaceholderOption(option) || genericOptionDisabled(option)) continue;
     if (submittedCounts[String(option.value)] !== 1) continue;
+    if (wantedCountry) {
+      var optionLabel = String(option.label || "").trim();
+      var optionNation = optionCountry(optionLabel) || (crmKey === "nationality" ? resolveCountry(optionLabel, true) : "");
+      if (optionNation === wantedCountry) countryMatches.push(option);
+    }
     var displayLabel = genericSelectNorm(option.label);
     var optionValue = genericSelectNorm(option.value);
     var textHit = !!aliases[displayLabel];
@@ -3959,7 +4116,9 @@ function matchGenericSelectOption(el, value, crmKey, isPlaceholderOption) {
     }
     matches.push(option);
   }
-  return matches.length === 1 ? matches[0] : null;
+  if (matches.length === 1) return matches[0];
+  // Two options for one country ("England" and "Scotland" for the UK) stay manual.
+  return !matches.length && countryMatches.length === 1 ? countryMatches[0] : null;
 }
 
 /**
@@ -3986,6 +4145,7 @@ function applyGenericSelectOption(el, opt) {
     }
     el.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
     el.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
+    refreshChosenWidget(el);
     if (el.options[el.selectedIndex] !== opt) return false;
     return true;
   } catch (error) {
@@ -3998,14 +4158,22 @@ function applyGenericSelectOption(el, opt) {
  * it; when several controls ask for the same key, all of them stay manual. Classification,
  * fillability and uniqueness are recomputed from live metadata immediately before each write.
  */
-async function autofillGeneric(fieldMap, fields) {
+async function autofillGeneric(crmMap, fields) {
+  var crmKeys = Object.keys(crmMap);
   var report = { mapping: null, filled: [], skippedExisting: [], noCrmValue: [], manualReview: [], unmatched: [] };
   var matched = new Set();
   var reviewedGroups = new Set();
   var writtenKeys = new Set();
+  var manualEls = [];
+  var seen = new Set();
+  var fieldMap = crmMap;
+
+  /** One exact-match pass over these controls. */
+  async function pass(fields) {
   for (var i = 0; i < fields.length; i++) {
     var el = fields[i].element;
     if (!el || el.isConnected === false) continue;
+    seen.add(el);
     var field = liveFieldMeta(el);
     var item = {
       fieldName: field.name || field.id || "",
@@ -4020,13 +4188,13 @@ async function autofillGeneric(fieldMap, fields) {
       var checked = field.name
         ? fields.some(function (other) { return other.type === "radio" && other.name === field.name && other.element.checked; })
         : el.checked;
-      if (!checked) report.manualReview.push(item);
+      if (!checked) { report.manualReview.push(item); manualEls.push({ item: item, el: el }); }
       continue;
     }
-    var existing = String(el.value || "").trim();
+    var existing = genericExistingValue(el);
     var key = genericFieldKey(field);
-    if (key && (writtenKeys.has(key) || countLiveGenericKey(key) !== 1)) key = "";
-    var value = key ? String(fieldMap[key] || "").trim() : "";
+    if (key && !genericKeyRepeatable(key) && (writtenKeys.has(key) || countLiveGenericKey(key) !== 1)) key = "";
+    var value = key ? genericCrmValue(fieldMap, key) : "";
     if (key) matched.add(key);
     if (existing) {
       if (value) report.skippedExisting.push(Object.assign({ name: key, existingValue: truncate(existing, 30), reason: "Field already has a value" }, item));
@@ -4034,8 +4202,8 @@ async function autofillGeneric(fieldMap, fields) {
     }
     field = liveFieldMeta(el);
     key = genericFieldKey(field);
-    if (key && (writtenKeys.has(key) || countLiveGenericKey(key) !== 1)) key = "";
-    value = key ? String(fieldMap[key] || "").trim() : "";
+    if (key && !genericKeyRepeatable(key) && (writtenKeys.has(key) || countLiveGenericKey(key) !== 1)) key = "";
+    value = key ? genericCrmValue(fieldMap, key) : "";
     item.fieldLabel = field.label || item.fieldLabel;
     item.type = (field.type || field.tagName || item.type).toLowerCase();
     if (value && isFillable(el) && await setElementValue(el, value, { label: field.label, name: field.name, id: field.id, crmKey: key })) {
@@ -4046,11 +4214,502 @@ async function autofillGeneric(fieldMap, fields) {
     }
     if (key && !value) report.noCrmValue.push(Object.assign({ name: key }, item));
     report.manualReview.push(item);
+    manualEls.push({ item: item, el: el });
   }
-  report.unmatched = Object.keys(fieldMap).filter(function (crmKey) {
+  }
+
+  // Answering one control can reveal more (a country list shows the address lines), so the page is
+  // scanned again after each pass that wrote something, for up to three further passes.
+  for (var round = 0; round < 4; round++) {
+    fieldMap = genericDerivedKeys(genericAddressMap(crmMap));
+    var wrote = report.filled.length;
+    await pass(fields);
+    if (report.filled.length === wrote) break;
+    await waitMs(300);
+    fields = scanFormFields({ mode: "fill" }).filter(function (live) { return !seen.has(live.element); });
+    if (!fields.length) break;
+  }
+  fieldMap = genericDerivedKeys(genericAddressMap(crmMap));
+  await fillGenericSplitDates(fieldMap, report, matched, manualEls);
+  await guessRemaining(fieldMap, report, manualEls, matched);
+  report.unmatched = crmKeys.filter(function (crmKey) {
     return String(fieldMap[crmKey] || "").trim() && !matched.has(crmKey);
   });
   return report;
+}
+
+
+/**
+ * The CRM map shaped for this page's address controls. The CRM keeps each address as one
+ * comma-joined text that may end in the city, postcode and country. Only for a part the page asks
+ * for in its own control is it peeled off the street text; the street text is then spread over the
+ * street lines the page offers ("Address Line 1" to "Address Line 4"), with any surplus joined
+ * into the last line. A page with one street control keeps the whole text.
+ */
+function genericAddressMap(fieldMap) {
+  var present = {};
+  var live = scanFormFields({ mode: "full" });
+  for (var i = 0; i < live.length; i++) {
+    var key = genericFieldKey(liveFieldMeta(live[i].element));
+    if (key) present[key] = true;
+  }
+  var asked = Object.keys(present);
+  var out = Object.assign({}, fieldMap, normalizeAddressText(fieldMap, asked));
+  [
+    { base: "location", lines: ["addressLine2", "addressLine3", "addressLine4"] },
+    { base: "permanentAddress", lines: ["permanentAddressLine2", "permanentAddressLine3", "permanentAddressLine4"] },
+  ].forEach(function (kind) {
+    var offered = kind.lines.filter(function (key) { return present[key] && !crmText(out[key]); });
+    var parts = crmText(out[kind.base]).split(/[\n\r,;]+/).map(crmText).filter(Boolean);
+    if (!present[kind.base] || !offered.length || parts.length < 2) return;
+    var slots = offered.length + 1;
+    var lines = parts.slice(0, slots - 1);
+    lines.push(parts.slice(slots - 1).join(", "));
+    out[kind.base] = lines[0];
+    offered.forEach(function (key, index) { if (lines[index + 1]) out[key] = lines[index + 1]; });
+  });
+  return out;
+}
+
+/** The record a control sits in: an academic one (Qualifications 1) or a job (Employment 2), with its own heading as id. */
+function genericRecordSection(el) {
+  var stack = genericHeadingStack(el);
+  for (var i = stack.length - 1; i >= 0; i--) {
+    var heading = genericWords(stack[i]);
+    if (/\b(employ|employment|experience|work|job|career|occupation)\b/.test(heading)) return { kind: "employment", id: heading };
+    if (/\b(qualification|qualifications|education|academic|school|schooling|study|studies|degree)\b/.test(heading)) return { kind: "academic", id: heading };
+  }
+  return null;
+}
+
+/** Date of "Date of Birth Day", "dob_month" or "SPLITDATE_Y_IPR_DOB": which part this control is, and the date it belongs to. */
+function genericDatePart(field) {
+  var el = field.element;
+  var texts = [field.label, genericNameWords(el.name), genericNameWords(el.id)];
+  for (var i = 0; i < texts.length; i++) {
+    var words = genericLabelWords(texts[i] || "");
+    var hit = words.match(/^(.*?)\s*\b(day|dd|month|mm|year|yyyy|yy)$/);
+    if (hit && hit[1]) return { base: hit[1], part: /^(day|dd)$/.test(hit[2]) ? "d" : /^(month|mm)$/.test(hit[2]) ? "m" : "y" };
+  }
+  var split = String(el.id || el.name || "").match(/^SPLITDATE_([DMY])_(.+)$/i);
+  if (split) return { base: genericWords(split[2]), part: split[1].toLowerCase() };
+  return null;
+}
+
+/**
+ * Fill dates a page splits into day, month and year controls (selects or typed boxes). The date's
+ * own label picks the CRM key; a date the page asks for in one control is matched elsewhere.
+ */
+async function fillGenericSplitDates(fieldMap, report, matched, manualEls) {
+  var live = scanFormFields({ mode: "fill" });
+  var dateKeys = Object.create(null);
+  Object.keys(GENERIC_DATE_GROUPS).forEach(function (key) {
+    GENERIC_DATE_GROUPS[key].forEach(function (alias) { dateKeys[genericWords(alias)] = key; });
+  });
+  var groups = Object.create(null);
+  var order = [];
+  live.forEach(function (field) {
+    var el = field.element;
+    var kind = genericControlKind(el);
+    if (kind !== "select" && kind !== "text") return;
+    if (!isFillable(el) || genericExistingValue(el)) return;
+    var info = genericDatePart(field);
+    if (!info) return;
+    var key = dateKeys[info.base];
+    var record = "";
+    if (!key) {
+      // "Date completed" or "Start date" means the record it sits in: a qualification or a job.
+      var section = genericRecordSection(el);
+      var table = section && GENERIC_SECTION_DATES[section.kind];
+      if (table) {
+        Object.keys(table).forEach(function (candidate) {
+          if (!key && table[candidate].some(function (alias) { return genericWords(alias) === info.base; })) key = candidate;
+        });
+        record = section.id;
+      }
+    }
+    if (!key || guessForbidden(el, field.label || "")) return;
+    var id = key + "|" + record;
+    if (!groups[id]) { groups[id] = { key: key }; order.push(id); }
+    if (!groups[id][info.part]) groups[id][info.part] = field;
+  });
+  for (var g = 0; g < order.length; g++) {
+    var group = groups[order[g]];
+    var crmKey = group.key;
+    var present = ["d", "m", "y"].filter(function (part) { return group[part]; });
+    // A record without this date takes its fallback key (a graduation year stands in for an end date).
+    var source = [crmKey].concat(GENERIC_DATE_FALLBACK[crmKey] || []).filter(function (candidate) { return crmText(fieldMap[candidate]); })[0] || crmKey;
+    var date = splitDateParts(fieldMap[source]);
+    // A lone day, month or year control is not a split date.
+    if (present.length < 2 || !date || matched.has(crmKey)) continue;
+    var wrote = 0;
+    for (var p = 0; p < present.length; p++) {
+      var part = present[p];
+      var piece = date[part];
+      if (!piece) continue;
+      var field = group[part];
+      var el = field.element;
+      var ok = false;
+      if (el.tagName === "SELECT") {
+        var option = splitDateOption(el, piece, part === "m" ? "month" : part === "d" ? "day" : "year");
+        ok = !!option && applySelectOption(el, option);
+      } else {
+        var text = part === "y" && el.maxLength === 2 ? String(piece).slice(-2) : String(piece);
+        ok = await setElementValue(el, text, { label: field.label, name: field.name, id: field.id, crmKey: "splitDatePart" });
+      }
+      if (!ok) continue;
+      wrote++;
+      for (var m = manualEls.length - 1; m >= 0; m--) {
+        if (manualEls[m].el === el) { report.manualReview.splice(report.manualReview.indexOf(manualEls[m].item), 1); manualEls.splice(m, 1); }
+      }
+    }
+    if (wrote) {
+      matched.add(crmKey);
+      report.filled.push({ name: crmKey, value: truncate(String(fieldMap[source]), 30), fieldName: "", fieldLabel: genericWords(crmKey), type: "date", required: false, matchReason: "Split date" });
+    }
+  }
+}
+
+// ─── Best guesses for controls the exact matcher left manual ─────────────
+
+/** True when a guess may never write here: credentials, payment, declarations, auth forms. */
+function guessForbidden(el, label) {
+  var form = el.form || (el.closest && el.closest("form"));
+  if (form && form.querySelector("input[type='password']")) return true;
+  if (form && GENERIC_BLOCKED.form && GENERIC_BLOCKED.form.test(genericFormContext(form))) return true;
+  var shown = genericWords([label, el.getAttribute("placeholder"), getAriaDescribedbyText(el)].join(" "));
+  // Street lines after the first take only the split of their own address, never a guess.
+  if (/\b(address|street|line)( line)? ?[2-9]\b/.test(shown)) return true;
+  var own = genericWords([shown, el.name, el.id].join(" "));
+  if (GENERIC_NEVER_GUESS.test(own) || GENERIC_OTHER_RECORD.test(shown)) return true;
+  // Whatever sits under a declaration, consent, payment or sign-in heading stays the person's own to complete.
+  return /\b(sign in|log in|login|sign up|create an account|create account|register|registration|password|payment|billing|bank|card details|declaration|consent|signature|terms|privacy)\b/.test(genericWords(genericSectionText(el)));
+}
+
+/** Whether a CRM key may answer this control, given the person it asks about. */
+function guessKeyAllowed(crmKey, el, label) {
+  var text = genericWords([label, el.name, el.id, genericSectionText(el)].join(" "));
+  var ownerless = true;
+  for (var i = 0; i < GENERIC_THIRD_PARTY.length; i++) {
+    var rule = GENERIC_THIRD_PARTY[i];
+    if (!rule.field.test(text)) continue;
+    ownerless = false;
+    if (!rule.keys || !rule.keys.test(crmKey)) return false;
+  }
+  // An applicant control never takes another person's CRM key.
+  return ownerless ? !/^(emergency|cvReferee|employer|cvCurrentEmployer)/.test(crmKey) : true;
+}
+
+/** A text box that opens a suggestion list while typing (subject, school, employer look-ups). */
+function isTypeaheadInput(el) {
+  if (!el || el.tagName !== "INPUT") return false;
+  var type = (el.getAttribute("type") || "text").toLowerCase();
+  if (["text", "search", ""].indexOf(type) < 0) return false;
+  return (el.getAttribute("role") || "").toLowerCase() === "combobox" ||
+    /^(list|both|inline)$/i.test(el.getAttribute("aria-autocomplete") || "") ||
+    /^(true|listbox)$/i.test(el.getAttribute("aria-haspopup") || "");
+}
+
+/**
+ * Type a value into a look-up box and take the suggestion that names it. A page that offers
+ * nothing keeps the typed text. A page that offers only other names gets the box cleared.
+ */
+async function fillTypeahead(el, value) {
+  var text = String(value || "").trim();
+  if (!text) return false;
+  var proto = window.HTMLInputElement.prototype;
+  var desc = Object.getOwnPropertyDescriptor(proto, "value");
+  function write(next) {
+    if (desc && desc.set) desc.set.call(el, next); else el.value = next;
+    el.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+  }
+  try { el.focus(); } catch (error) { /* ignore */ }
+  write(text);
+  var options = [];
+  for (var attempt = 0; attempt < 6 && !options.length; attempt++) {
+    await waitMs(120 + attempt * 60);
+    options = getScopedComboboxOptions(el).filter(function (option) {
+      return !/no option found|no matches found|no results/i.test(option.textContent || "");
+    });
+  }
+  if (!options.length) {
+    el.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
+    return true;
+  }
+  var wanted = normalize(text);
+  var best = null, bestScore = 0;
+  options.forEach(function (option) {
+    var label = (option.getAttribute("data-value") || option.getAttribute("title") || option.textContent || "").replace(/\s+/g, " ").trim();
+    var score = scoreComboboxOption(wanted, label);
+    if (score > bestScore) { bestScore = score; best = option; }
+  });
+  if (best && bestScore >= 80 && safeClick(best, "option")) {
+    await waitMs(80);
+    return true;
+  }
+  write("");
+  el.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
+  return false;
+}
+
+/**
+ * Fill the remaining empty text, date and select controls with the closest CRM value, mark each
+ * on the page, and ask staff to confirm or remove it. Radios, checkboxes and files stay manual.
+ */
+async function guessRemaining(fieldMap, report, manualEls, matched) {
+  var keys = Object.keys(fieldMap).filter(function (key) { return String(fieldMap[key] || "").trim() && SYNONYM_MAP[key]; });
+  if (!keys.length) return;
+  if (report.filled.length) await waitMs(250);
+  var live = scanFormFields({ mode: "fill" });
+  warmSynonymCaches();
+  precomputeFieldMatchMeta(live);
+  // A CRM value answers one control, so a page that repeats a section (Qualification 1, 2, 3)
+  // takes the chosen record once. Phone and email may fill every control that asks for them.
+  var repeatable = { phone: 1, email: 1, phoneCountryCode: 1 };
+  var radioGroups = {};
+  for (var i = 0; i < live.length; i++) {
+    var field = live[i];
+    var el = field.element;
+    var isRadio = (field.type || "").toLowerCase() === "radio";
+    var kind = isRadio ? "radio" : genericControlKind(el) || (isTypeaheadInput(el) ? "typeahead" : "");
+    if (!kind || el.isConnected === false || !isFillable(el)) continue;
+    if (isRadio) {
+      var group = el.name ? "radio:" + el.name : "";
+      if (!group || radioGroups[group] || guessRadioChecked(el)) continue;
+      radioGroups[group] = true;
+    } else if (genericExistingValue(el)) continue;
+    // A radio group is asked by its legend or question; a lone control by its own label.
+    var label = isRadio ? (field.fieldsetLegend || field.nearestHeading || "") : (field.label || "");
+    if (!label && !field.name && !field.id) continue;
+    if (guessForbidden(el, label)) continue;
+    var best = "", bestScore = 0, second = 0;
+    // The control's own name, id and label decide the key. Section headings ("Home Address") would
+    // pull every field under them toward the address keys.
+    var ownText = [field.name, field.id, genericQuestionCore(label)].filter(Boolean).join(" ");
+    for (var k = 0; k < keys.length; k++) {
+      if (!repeatable[keys[k]] && matched.has(keys[k])) continue;
+      var score = matchScore(keys[k], ownText, field.autocomplete, field._terminalToken, field._sectionKind);
+      if (!guessKeyAllowed(keys[k], el, label)) score = 0;
+      if (score > bestScore) { second = bestScore; bestScore = score; best = keys[k]; }
+      else if (score > second) second = score;
+    }
+    // A guess needs a clear winner. A near tie between two keys stays manual.
+    if (!best || bestScore < 65 || bestScore - second < 10) continue;
+    var value = String(fieldMap[best]).trim();
+    // A question ("Do you want to add a Term Time Address?") wants an answer. Only a Yes or No
+    // from the CRM can answer it; an address or a name never does.
+    if (guessIsQuestion(label) && !crmYesNo(value)) continue;
+    var before = guessSnapshot(el);
+    var written = false;
+    try {
+      written = isRadio
+        ? setRadioGroupValue(el, value, best)
+        : kind === "typeahead"
+          ? await fillTypeahead(el, value)
+          : await setElementValue(el, value, { label: label, name: field.name, id: field.id, crmKey: best, guess: true });
+      // A dropdown can fill the lists below it (a qualification fills its grades). Give the page time.
+      if (written && kind === "select") await waitMs(350);
+    } catch (error) { written = false; }
+    if (!written) { guessRestore(el, before); continue; }
+    matched.add(best);
+    report.filled.push({
+      name: best, value: truncate(value, 30), fieldName: field.name || field.id || "",
+      fieldLabel: label || "Unlabelled field", type: (field.type || field.tagName || "").toLowerCase(),
+      required: !!field.required, matchReason: "Best guess, confirm on the page", guessed: true,
+    });
+    for (var m = manualEls.length - 1; m >= 0; m--) {
+      if (manualEls[m].el === el || (isRadio && el.name && manualEls[m].el.name === el.name)) {
+        report.manualReview.splice(report.manualReview.indexOf(manualEls[m].item), 1);
+        manualEls.splice(m, 1);
+      }
+    }
+    showGuessReview(el, before);
+  }
+}
+
+/** A yes or no question ("Do you want...", "Are you..."). "What is your..." asks for a value, so it is not one. */
+function guessIsQuestion(label) {
+  return /^\s*(do|does|did|are|is|have|has|would|will|can|should|were|was) (you|your|the|they|i|we)\b/i.test(String(label || ""));
+}
+
+/**
+ * CRM answers an unmapped page can ask for that the CRM does not store, taken from the stored
+ * ones the way a mapped portal does: country of birth follows nationality, and so on.
+ */
+function genericDerivedKeys(fieldMap) {
+  var out = Object.assign({}, fieldMap);
+  var parsed = Object.assign({}, fieldMap, normalizeAddressText(fieldMap, [], true));
+  ["countryOfBirth", "currentDomicile", "passportIssueNation", "holdsBritishPassport", "holdsEuPassport", "applyingFromWithinUk"].forEach(function (key) {
+    if (crmText(out[key])) return;
+    var value = crmText(DERIVED_KEYS[key](fieldMap, parsed));
+    if (value) out[key] = value;
+  });
+  Object.keys(GENERIC_EXTRA_SYNONYMS).forEach(function (key) {
+    if (!SYNONYM_MAP[key]) SYNONYM_MAP[key] = GENERIC_EXTRA_SYNONYMS[key].slice();
+  });
+  return out;
+}
+
+/** True when any radio of this control's group is already chosen. */
+function guessRadioChecked(el) {
+  return radioGroupOf(el).some(function (radio) { return radio.checked; });
+}
+
+function radioGroupOf(el) {
+  if (!el.name) return [el];
+  try {
+    return Array.prototype.slice.call((el.ownerDocument || document).querySelectorAll('input[type="radio"][name="' + CSS.escape(el.name) + '"]'));
+  } catch (error) { return [el]; }
+}
+
+function guessSnapshot(el) {
+  if (el.type === "radio") return { radio: true };
+  return el.tagName === "SELECT" ? { index: el.selectedIndex } : { value: el.value };
+}
+
+/** Put a control back to what it held before a guess, and tell the page. */
+function guessRestore(el, before) {
+  try {
+    if (before.radio) {
+      radioGroupOf(el).forEach(function (radio) { radio.checked = false; });
+    } else if (el.tagName === "SELECT") {
+      el.selectedIndex = before.index;
+      refreshChosenWidget(el);
+    } else {
+      var proto = el.tagName === "TEXTAREA" ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
+      var desc = Object.getOwnPropertyDescriptor(proto, "value");
+      if (desc && desc.set) desc.set.call(el, before.value); else el.value = before.value;
+    }
+    el.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+    el.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
+  } catch (error) { /* the page replaced the control */ }
+}
+
+var GUESS_REVIEW = { root: null, items: [], timer: 0 };
+var GUESS_BADGE_WIDTH = 232;
+var GUESS_BADGE_HEIGHT = 32;
+
+function guessReviewRoot() {
+  if (GUESS_REVIEW.root && GUESS_REVIEW.root.host.isConnected) return GUESS_REVIEW.root;
+  var host = document.createElement("div");
+  host.setAttribute("data-sams-guess-review", "");
+  host.style.cssText = "position:absolute;top:0;left:0;width:0;height:0;z-index:2147483647;";
+  var root = host.attachShadow({ mode: "closed" });
+  var style = document.createElement("style");
+  // Colours follow the extension popup: indigo text and buttons on white with a light indigo border.
+  style.textContent =
+    ".badge{position:absolute;width:max-content;display:flex;align-items:center;gap:8px;padding:5px 6px 5px 10px;background:#fff;color:#312e81;" +
+    "border:1px solid #c7d2fe;border-radius:9px;box-shadow:0 6px 18px rgba(38,34,97,.2);font:600 12px/1.2 system-ui,sans-serif;white-space:nowrap}" +
+    ".badge[hidden]{display:none}button{margin:0;padding:5px 10px;border:1px solid #c7d2fe;border-radius:7px;background:#fff;color:#312e81;font:inherit;cursor:pointer}" +
+    "button:hover{background:#f5f3ff}button.yes{border-color:#312e81;background:#312e81;color:#fff}button.yes:hover{background:#262261}" +
+    "button:focus-visible{outline:2px solid #818cf8;outline-offset:2px}";
+  root.appendChild(style);
+  (document.body || document.documentElement).appendChild(host);
+  GUESS_REVIEW.root = root;
+  return root;
+}
+
+function guessAnchor(el) {
+  if (el.type === "radio") return el.closest("fieldset") || el.parentElement || el;
+  return shownChosenContainer(el) || el;
+}
+
+function placeGuessBadges() {
+  GUESS_REVIEW.items.forEach(function (item) {
+    var anchor = guessAnchor(item.el);
+    var rect = anchor.isConnected ? anchor.getBoundingClientRect() : null;
+    var shown = !!rect && rect.width > 0 && rect.height > 0;
+    item.badge.hidden = !shown;
+    if (!shown) return;
+    // Beside the field so it never covers the next one; under it only when the page has no room.
+    // The decision uses fixed sizes and keeps its last answer unless the room changes clearly, so
+    // layout shifts on the page cannot make the badge jump between the two places.
+    var room = document.documentElement.clientWidth - rect.right - 8;
+    var side = item.side === "right" ? room >= GUESS_BADGE_WIDTH - 40 : room >= GUESS_BADGE_WIDTH + 40;
+    item.side = side ? "right" : "below";
+    if (side) {
+      item.badge.style.top = (rect.top + window.scrollY + Math.max(0, (rect.height - GUESS_BADGE_HEIGHT) / 2)) + "px";
+      item.badge.style.left = (rect.right + window.scrollX + 8) + "px";
+    } else {
+      item.badge.style.top = (rect.bottom + window.scrollY + 3) + "px";
+      item.badge.style.left = (rect.left + window.scrollX) + "px";
+    }
+  });
+}
+
+function closeGuess(item) {
+  var at = GUESS_REVIEW.items.indexOf(item);
+  if (at >= 0) GUESS_REVIEW.items.splice(at, 1);
+  item.badge.remove();
+  var anchor = guessAnchor(item.el);
+  anchor.style.removeProperty("outline");
+  anchor.style.removeProperty("outline-offset");
+  anchor.style.removeProperty("background-color");
+  if (item.saved.outline) anchor.style.setProperty("outline", item.saved.outline);
+  if (item.saved.offset) anchor.style.setProperty("outline-offset", item.saved.offset);
+  if (item.saved.background) anchor.style.setProperty("background-color", item.saved.background);
+  item.el.removeEventListener("input", item.onEdit, true);
+  item.el.removeEventListener("change", item.onEdit, true);
+  if (!GUESS_REVIEW.items.length && GUESS_REVIEW.timer) {
+    window.clearInterval(GUESS_REVIEW.timer);
+    window.removeEventListener("resize", placeGuessBadges);
+    window.removeEventListener("scroll", placeGuessBadges, true);
+    GUESS_REVIEW.timer = 0;
+  }
+}
+
+/** Highlight a guessed control and attach a "Is this correct?" Yes / Remove badge to it. */
+function showGuessReview(el, before) {
+  var root = guessReviewRoot();
+  var anchor = guessAnchor(el);
+  var item = {
+    el: el,
+    saved: {
+      outline: anchor.style.getPropertyValue("outline"),
+      offset: anchor.style.getPropertyValue("outline-offset"),
+      background: anchor.style.getPropertyValue("background-color"),
+    },
+  };
+  anchor.style.setProperty("outline", "2px solid #6366f1", "important");
+  anchor.style.setProperty("outline-offset", "1px", "important");
+  anchor.style.setProperty("background-color", "#eef2ff", "important");
+  var badge = document.createElement("div");
+  badge.className = "badge";
+  badge.setAttribute("role", "group");
+  badge.setAttribute("aria-label", "Best guess review");
+  var text = document.createElement("span");
+  text.textContent = "Is this correct?";
+  var yes = document.createElement("button");
+  yes.type = "button";
+  yes.className = "yes";
+  yes.textContent = "Yes";
+  var remove = document.createElement("button");
+  remove.type = "button";
+  remove.textContent = "Remove";
+  badge.append(text, yes, remove);
+  root.appendChild(badge);
+  item.badge = badge;
+  yes.addEventListener("click", function (event) { event.preventDefault(); event.stopPropagation(); closeGuess(item); });
+  remove.addEventListener("click", function (event) {
+    event.preventDefault();
+    event.stopPropagation();
+    closeGuess(item);
+    guessRestore(el, before);
+  });
+  // Staff who type in the field have reviewed it themselves.
+  item.onEdit = function (event) { if (event.isTrusted) closeGuess(item); };
+  el.addEventListener("input", item.onEdit, true);
+  el.addEventListener("change", item.onEdit, true);
+  GUESS_REVIEW.items.push(item);
+  if (!GUESS_REVIEW.timer) {
+    GUESS_REVIEW.timer = window.setInterval(placeGuessBadges, 400);
+    window.addEventListener("resize", placeGuessBadges);
+    window.addEventListener("scroll", placeGuessBadges, true);
+  }
+  placeGuessBadges();
+  // The page may still be laying out, and a background tab slows timers: place again shortly.
+  window.setTimeout(placeGuessBadges, 60);
+  window.setTimeout(placeGuessBadges, 400);
 }
 
 /**
