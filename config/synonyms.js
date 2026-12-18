@@ -79,6 +79,29 @@ const SYNONYM_MAP = {
     "known by any other name", "previous name",
     "other name", "former name", "alias",
   ],
+  holdsUkOrIrishPassport: [
+    "uk/irish passport", "uk or irish passport", "british or irish passport",
+    "do you have a uk/irish passport",
+  ],
+  everHeldUkVisa: [
+    "ever held a uk visa", "held a uk visa", "have you ever held a uk visa",
+    "uk visa of any type", "ever held a uk visa of any type",
+  ],
+  ukNational: [
+    "uk national", "british national", "are you a uk national",
+  ],
+  referenceFirstName: [
+    "referee first name", "reference first name", "referee given name",
+  ],
+  referenceLastName: [
+    "referee last name", "reference last name", "referee surname", "reference surname",
+  ],
+  houseNumber: [
+    "house number", "house name", "house number/name", "building number",
+  ],
+  streetName: [
+    "street", "street name",
+  ],
   // ── Contact ───────────────────────────────────────────────────────
   location: [
     "location", "address", "street address", "current address",
@@ -677,6 +700,11 @@ const GENERIC_BLOCKED = {
   form: /\b(reset password|password reset|forgot password|recover(?:y|ing)?|send reset|sign in|log in|login|create an account|create account|register|registration|one time|otp|verification code)\b/,
 };
 
+// A sign-up form takes the applicant's own details even beside a password box or "Register"
+// wording, so these words stop blocking inside one. Recovery and payment forms are never sign-up forms.
+const GENERIC_SIGN_UP_WORDS = /\b(register|registration|sign up|signup|create (an |a |your )?(new )?account)\b/g;
+const GENERIC_NOT_SIGN_UP = /\b(reset (your |my |the )?password|password reset|forgot|forgotten|recover(?:y|ing)?|send reset|one time|otp|verification code|pay now|payment|checkout|check out|billing)\b/;
+
 // Controls a best guess never fills, whatever the CRM holds: credentials, payment, declarations and
 // consent, plus labels that name a different record than the applicant's own ("Previous surname").
 // A guess also never lands in a form with a password field or an auth/recovery purpose.
@@ -970,6 +998,6 @@ const EU_COUNTRIES = [
 
 globalThis.SAMS_SYNONYMS = {
   STOPWORDS, SYNONYM_MAP, AUTOCOMPLETE_KEY_MAP, AUTOCOMPLETE_PURPOSES,
-  GENERIC_FIELDS, GENERIC_BLOCKED, GENERIC_NEVER_GUESS, GENERIC_OTHER_RECORD, GENERIC_DATE_GROUPS, GENERIC_SECTION_DATES, GENERIC_DATE_FALLBACK, GENERIC_EXTRA_SYNONYMS, GENERIC_THIRD_PARTY, GENERIC_SELECT_EQUIV, COUNTRIES, EU_COUNTRIES,
+  GENERIC_FIELDS, GENERIC_BLOCKED, GENERIC_NEVER_GUESS, GENERIC_OTHER_RECORD, GENERIC_DATE_GROUPS, GENERIC_SECTION_DATES, GENERIC_DATE_FALLBACK, GENERIC_EXTRA_SYNONYMS, GENERIC_THIRD_PARTY, GENERIC_SELECT_EQUIV, COUNTRIES, EU_COUNTRIES, GENERIC_SIGN_UP_WORDS, GENERIC_NOT_SIGN_UP,
 };
 }

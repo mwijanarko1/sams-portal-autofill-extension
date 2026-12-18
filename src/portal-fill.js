@@ -202,7 +202,7 @@ if (!globalThis.__SAMS_PORTAL_FILL_LOADED__) {
           .filter((section) => section && typeof section.title === "string" && Array.isArray(section.keys))
           .map((section) => ({ title: section.title.slice(0, 40), keys: section.keys.filter((key) => typeof key === "string").slice(0, 40) }));
         try {
-          reply({ titles: SAMS_ENGINE.pageRecordSections(sections), singleAddress: SAMS_ENGINE.pageSingleAddress() });
+          reply({ titles: SAMS_ENGINE.pageRecordSections(sections), suffixedTitles: SAMS_ENGINE.pageSuffixedSections ? SAMS_ENGINE.pageSuffixedSections(sections) : [], singleAddress: SAMS_ENGINE.pageSingleAddress() });
         } catch (error) {
           reply({ error: error.message || String(error) });
         }

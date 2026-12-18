@@ -16,6 +16,8 @@ var GENERIC_THIRD_PARTY = globalThis.SAMS_SYNONYMS.GENERIC_THIRD_PARTY || [];
 var GENERIC_SELECT_EQUIV = globalThis.SAMS_SYNONYMS.GENERIC_SELECT_EQUIV || {};
 var COUNTRIES = globalThis.SAMS_SYNONYMS.COUNTRIES || [];
 var EU_COUNTRIES = globalThis.SAMS_SYNONYMS.EU_COUNTRIES || [];
+var GENERIC_SIGN_UP_WORDS = globalThis.SAMS_SYNONYMS.GENERIC_SIGN_UP_WORDS;
+var GENERIC_NOT_SIGN_UP = globalThis.SAMS_SYNONYMS.GENERIC_NOT_SIGN_UP;
 
 if (globalThis.__SAMS_PORTAL_AUTOFILL_LOADED__) {
   // The engine is already registered in this frame.
@@ -23,21 +25,47 @@ if (globalThis.__SAMS_PORTAL_AUTOFILL_LOADED__) {
 globalThis.__SAMS_PORTAL_AUTOFILL_LOADED__ = true;
 
 var FORBIDDEN_CONTROL_TEXT = /\b(submit|pay|send|delete|confirm|declare|agree|next|save|continue)\b/i;
-var ACTIVE_PORTAL = (globalThis.SAMS_PORTALS || []).find(function (portal) {
-  return (portal.origins || []).includes(location.origin) &&
-    (!(portal.pageMatchers || []).length || portal.pageMatchers.some(function (matcher) {
-      return typeof matcher === "string" ? location.pathname.includes(matcher) : matcher.test(location.pathname);
-    }));
-}) || null;
-
-if (ACTIVE_PORTAL && ACTIVE_PORTAL.extraSynonyms) {
-  Object.keys(ACTIVE_PORTAL.extraSynonyms).forEach(function (key) {
-    SYNONYM_MAP[key] = (SYNONYM_MAP[key] || []).concat(ACTIVE_PORTAL.extraSynonyms[key]);
+function portalMatchesHere(portal) {
+  if (!(portal.origins || []).includes(location.origin)) return false;
+  var pageOk = !(portal.pageMatchers || []).length || portal.pageMatchers.some(function (matcher) {
+    return typeof matcher === "string" ? location.pathname.includes(matcher) : matcher.test(location.pathname);
+  });
+  if (!pageOk) return false;
+  // Hash routes (SPA panels) count only where the portal declares hashMatchers. Portals
+  // without the declaration match on the pathname alone, exactly as before.
+  if (!(portal.hashMatchers || []).length) return true;
+  return portal.hashMatchers.some(function (matcher) {
+    return typeof matcher === "string" ? location.hash.includes(matcher) : matcher.test(location.hash);
   });
 }
 
+function resolveActivePortal() {
+  return (globalThis.SAMS_PORTALS || []).find(portalMatchesHere) || null;
+}
+
+var ACTIVE_PORTAL = resolveActivePortal();
+var MERGED_PORTAL_EXTRAS = Object.create(null);
+
+function refreshActivePortal() {
+  // A hash-routed SPA can change route without reloading this document, and the engine
+  // loads once per document, so the active portal is re-resolved at scan/fill time from
+  // the current pathname and hash. Pathname-only portals resolve to the same portal.
+  ACTIVE_PORTAL = resolveActivePortal();
+  if (ACTIVE_PORTAL && ACTIVE_PORTAL.extraSynonyms && !MERGED_PORTAL_EXTRAS[ACTIVE_PORTAL.id]) {
+    MERGED_PORTAL_EXTRAS[ACTIVE_PORTAL.id] = true;
+    Object.keys(ACTIVE_PORTAL.extraSynonyms).forEach(function (key) {
+      SYNONYM_MAP[key] = (SYNONYM_MAP[key] || []).concat(ACTIVE_PORTAL.extraSynonyms[key]);
+    });
+  }
+  return ACTIVE_PORTAL;
+}
+
+refreshActivePortal();
+
 function portalOverrideKey(element) {
   if (!ACTIVE_PORTAL) return "";
+  var scoped = modalScopeKey(element);
+  if (scoped) return scoped;
   var overrides = ACTIVE_PORTAL.selectorOverrides || {};
   var keys = Object.keys(overrides);
   for (var i = 0; i < keys.length; i++) {
@@ -49,11 +77,212 @@ function portalOverrideKey(element) {
   return "";
 }
 
+/**
+ * The complete value of the control a label names, read only from a verified pairing:
+ * when `controlSelector` is given it must name exactly one control in this document and
+ * only that control counts (a missing, duplicate or blank control returns ""); otherwise
+ * only explicit pairings count (a label's own associated control, or the PeopleSoft
+ * `win9div<X>lbl` container naming control `<X>`). Neighbouring-row and neighbouring-cell
+ * guesses never count. When several explicit pairings name different values the result
+ * is ambiguous and returns "". Callers compare the result as a complete normalized
+ * value, and callers that pass a verified selector also prove the modal scope first
+ * (the scope probe for modal kinds, a gated modal control for the institution gate).
+ */
+function labelledValueText(labelText, controlSelector) {
+  var wanted = plainWords(labelText);
+  if (!wanted && !controlSelector) return "";
+  function controlText(el) {
+    if (!el) return "";
+    if (el.tagName === "SELECT") {
+      var opt = el.options[el.selectedIndex];
+      return opt ? (opt.text || opt.value || "").trim() : "";
+    }
+    if (el.tagName === "INPUT" || el.tagName === "TEXTAREA") return String(el.value || "").trim();
+    return (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim();
+  }
+  if (controlSelector) {
+    var verified = [];
+    try { verified = Array.prototype.slice.call(document.querySelectorAll(controlSelector)); } catch (error) { return ""; }
+    if (verified.length !== 1) return "";
+    return controlText(verified[0]);
+  }
+  var labels = [];
+  try {
+    Array.prototype.slice.call(document.querySelectorAll("label, span, div, td, th, p")).forEach(function (el) {
+      if (plainWords((el.innerText || el.textContent || "")) === wanted) labels.push(el);
+    });
+  } catch (error) { return ""; }
+  var values = [];
+  labels.forEach(function (el) {
+    var control = el.control || null;
+    var htmlFor = el.getAttribute && el.getAttribute("for");
+    if (!control && htmlFor) {
+      try { control = document.getElementById(htmlFor); } catch (error) { /* invalid id */ }
+    }
+    var own = controlText(control);
+    if (own) values.push(own);
+    var node = el;
+    for (var depth = 0; depth < 4 && node; depth++) {
+      var pair = String(node.id || "").match(/^win9div(.+)lbl$/i);
+      if (pair) {
+        var paired = null;
+        try { paired = document.getElementById(pair[1]); } catch (error) { /* invalid id */ }
+        var pairedText = controlText(paired);
+        if (pairedText && pairedText !== own) values.push(pairedText);
+      }
+      node = node.parentElement;
+    }
+  });
+  var distinct = [];
+  values.forEach(function (value) {
+    var plain = plainWords(value);
+    if (plain && distinct.indexOf(plain) < 0) distinct.push(plain);
+  });
+  if (distinct.length !== 1) return "";
+  return values.filter(function (value) { return plainWords(value) === distinct[0]; })[0] || "";
+}
+
+/**
+ * A portal modal whose own kind control names its kind ("Address Type" with value
+ * "Home", "Email Type" with value "Personal"). The scope's `contains` selector says
+ * this document is that modal, its `kindLabel` names the label, and its `kinds` map
+ * kind names to selectorOverrides-shaped maps. The kind is read from that label's own
+ * control and compared as a complete normalized value; a kind with no map, a value
+ * that is not exactly a declared kind, or a control in a scoped modal that the active
+ * kind does not map, returns the manual sentinel so no label matching can fill it.
+ * Only portals that declare modalKindScopes are affected.
+ */
+function modalScopeKey(element) {
+  var scopes = ACTIVE_PORTAL && ACTIVE_PORTAL.modalKindScopes;
+  if (!scopes || !element || !element.ownerDocument) return "";
+  for (var i = 0; i < scopes.length; i++) {
+    var scope = scopes[i];
+    var probe = null;
+    try { probe = document.querySelector(scope.contains); } catch (error) { /* invalid selector */ }
+    if (!probe) continue;
+    var kindName = "";
+    if ((scope.kindRadios || []).length) {
+      // The kind is the staff-checked radio of the popup itself (for example a
+      // Permanent/Mailing address kind choice). Only a single checked radio naming a
+      // declared kind counts; no check, or checks naming two kinds, leaves it manual.
+      var checkedKinds = [];
+      scope.kindRadios.forEach(function (radio) {
+        var el = null;
+        try { el = document.querySelector(radio.selector); } catch (error) { /* invalid selector */ }
+        if (el && el.checked && checkedKinds.indexOf(radio.kind) < 0) checkedKinds.push(radio.kind);
+      });
+      if (checkedKinds.length === 1 && Object.prototype.hasOwnProperty.call(scope.kinds || {}, checkedKinds[0])) {
+        kindName = checkedKinds[0];
+      }
+    } else {
+      var kindText = plainWords(labelledValueText(scope.kindLabel || "", scope.kindControl || ""));
+      Object.keys(scope.kinds || {}).forEach(function (name) {
+        if (plainWords(name) === kindText) kindName = name;
+      });
+    }
+    if (!kindName) {
+      // The modal is present but its kind control is unreadable or its complete value is
+      // not a declared kind. Fill nothing in it: guessing the kind could put
+      // one kind's values into another kind's form.
+      var anyKindMaps = Object.keys(scope.kinds || {}).map(function (name) { return scope.kinds[name]; });
+      for (var m = 0; m < anyKindMaps.length; m++) {
+        var mKeys = Object.keys(anyKindMaps[m] || {});
+        for (var n = 0; n < mKeys.length; n++) {
+          var mSels = Array.isArray(anyKindMaps[m][mKeys[n]]) ? anyKindMaps[m][mKeys[n]] : [anyKindMaps[m][mKeys[n]]];
+          for (var p = 0; p < mSels.length; p++) {
+            var scopedHit = false;
+            try { scopedHit = element.matches(mSels[p]); } catch (error) { /* invalid selector */ }
+            if (scopedHit) return "__manual_scope__";
+          }
+        }
+      }
+      try { if (element.matches(scope.contains)) return "__manual_scope__"; } catch (error) { /* invalid selector */ }
+      continue;
+    }
+    var kindMap = scope.kinds[kindName] || null;
+    var inScope = false;
+    try { inScope = element.matches(scope.contains); } catch (error) { /* invalid selector */ }
+    var maps = kindMap ? [kindMap] : [];
+    var allMaps = Object.keys(scope.kinds || {}).map(function (name) { return scope.kinds[name]; });
+    if (kindMap) {
+      var keys = Object.keys(kindMap);
+      for (var k = 0; k < keys.length; k++) {
+        var selectors = Array.isArray(kindMap[keys[k]]) ? kindMap[keys[k]] : [kindMap[keys[k]]];
+        for (var j = 0; j < selectors.length; j++) {
+          try { if (element.matches(selectors[j])) return keys[k]; } catch (error) { /* invalid selector */ }
+        }
+      }
+    }
+    if (!inScope) {
+      for (var a = 0; a < allMaps.length && !inScope; a++) {
+        var allKeys = Object.keys(allMaps[a] || {});
+        for (var b = 0; b < allKeys.length && !inScope; b++) {
+          var sels = Array.isArray(allMaps[a][allKeys[b]]) ? allMaps[a][allKeys[b]] : [allMaps[a][allKeys[b]]];
+          for (var c = 0; c < sels.length; c++) {
+            try { inScope = element.matches(sels[c]); } catch (error) { /* invalid selector */ }
+            if (inScope) break;
+          }
+        }
+      }
+    }
+    if (inScope) return "__manual_scope__";
+  }
+  return "";
+}
+
 function portalBlocks(element) {
   if (!ACTIVE_PORTAL) return false;
+  // A page a blocklist selector is present on (for example a login page sharing the mapped
+  // pathname) stays manual as a whole. Only portals that declare blockedWhenPresent opt in.
+  var whenPresent = ACTIVE_PORTAL.blockedWhenPresent || [];
+  for (var w = 0; w < whenPresent.length; w++) {
+    var present = false;
+    try { present = !!document.querySelector(whenPresent[w]); } catch (error) { /* invalid selector */ }
+    if (present) return true;
+  }
   return (ACTIVE_PORTAL.blockedControls || []).some(function (selector) {
     try { return element.matches(selector) || !!element.closest(selector); } catch (error) { return false; }
   });
+}
+
+/**
+ * The one dropdown-item shape that may be clicked as an option even though an anchor
+ * would normally fail the link guard: an inert anchor item (no href, or only an empty,
+ * fragment or javascript:void href) inside the menu of a widget the active portal
+ * declares in `customDropdowns`, proven by that widget holding a declared hidden input.
+ * Any other anchor, button, submit control, role=button control, or item nested inside
+ * one of those keeps the shared guard in safeClick. Ancestors above the item are also
+ * checked here, so the exception never waives the guard for a nested item.
+ */
+function isDeclaredDropdownOption(target) {
+  if (!target || !ACTIVE_PORTAL || !(ACTIVE_PORTAL.customDropdowns || []).length) return false;
+  if (!target.classList || !target.classList.contains("item")) return false;
+  var tag = target.tagName || "";
+  if (tag === "BUTTON" || tag === "INPUT") return false;
+  if (target.getAttribute && target.getAttribute("role") === "button") return false;
+  var menu = target.closest && target.closest(".menu");
+  if (!menu) return false;
+  var widget = menu.closest && menu.closest(".dropdown, .ui.dropdown");
+  if (!widget) return false;
+  var declared = (ACTIVE_PORTAL.customDropdowns || []).some(function (spec) {
+    try { return Boolean(spec.hidden && widget.querySelector(spec.hidden)); } catch (error) { return false; }
+  });
+  if (!declared) return false;
+  if (tag === "A") {
+    if (target.hasAttribute && target.hasAttribute("formaction")) return false;
+    if (target.getAttribute && target.getAttribute("onclick")) return false;
+    var href = target.getAttribute ? target.getAttribute("href") : null;
+    if (href !== null) {
+      var inert = String(href).trim().toLowerCase();
+      if (inert !== "" && inert !== "#" && inert !== "javascript:void(0)" && inert !== "javascript:void(0);") return false;
+    }
+  } else if (tag !== "DIV" && tag !== "LI" && tag !== "SPAN") return false;
+  var ancestor = target.parentElement;
+  while (ancestor) {
+    if (ancestor.matches && ancestor.matches("button, a, [role='button']")) return false;
+    ancestor = ancestor.parentElement;
+  }
+  return true;
 }
 
 function safeClick(target, kind) {
@@ -62,10 +291,23 @@ function safeClick(target, kind) {
     target.getAttribute && target.getAttribute("aria-label"),
     target.getAttribute && target.getAttribute("title"),
   ].filter(Boolean).join(" "))) return false;
-  if (target.closest && target.closest("button, a, [role='button']")) return false;
+  var declaredOption = kind === "option" && isDeclaredDropdownOption(target);
+  if (target.closest && target.closest("button, a, [role='button']") && !declaredOption) return false;
   if (portalBlocks(target)) return false;
   if (kind === "radio" && !(target.matches && target.matches('input[type="radio"]'))) return false;
-  if (kind === "option" && !(target.matches && target.matches("[role='option'], lightning-base-combobox-item, .slds-listbox__option"))) return false;
+  if (kind === "option" && !declaredOption && !(target.matches && target.matches("[role='option'], lightning-base-combobox-item, .slds-listbox__option"))) return false;
+  // A verified dropdown option anchor with an empty or fragment href can still
+  // navigate on click(). Prevent only the default action for this click, so the
+  // widget handler still runs and no navigation or reload can follow.
+  if (declaredOption && (target.tagName || "") === "A") {
+    var optionHref = target.getAttribute ? String(target.getAttribute("href") || "").trim().toLowerCase() : "";
+    if (optionHref === "" || optionHref === "#") {
+      var preventNav = function (event) { event.preventDefault(); };
+      target.addEventListener("click", preventNav, true);
+      try { target.click(); } finally { target.removeEventListener("click", preventNav, true); }
+      return true;
+    }
+  }
   target.click();
   return true;
 }
@@ -213,14 +455,39 @@ function getSelectorPath(el) {
  * @param {Element} el
  * @returns {boolean}
  */
+/**
+ * True when a control sits inside a panel the active portal declares fillable
+ * (`allowedContainers`, opt-in per portal). Portals without the declaration are
+ * unaffected; a declared portal never fills outside its allowed panels, so those
+ * panels stay manual whole even when the page reuses a mapped control id there.
+ */
+function insideAllowedContainer(el) {
+  var containers = ACTIVE_PORTAL && ACTIVE_PORTAL.allowedContainers;
+  if (!containers || !containers.length) return true;
+  if (!el || !el.closest) return false;
+  return containers.some(function (selector) {
+    try { return Boolean(el.closest(selector)); } catch (error) { return false; }
+  });
+}
+
 function isFillable(el) {
-  if (el.disabled || el.readOnly || el.isConnected === false) return false;
+  if (el.disabled || el.isConnected === false) return false;
+  if (el.readOnly) {
+    // A readonly datepicker box a portal declares fillable (its verified text-date
+    // boxes only) may still be written by script; every other readonly control stays
+    // excluded exactly as before. Portals declare fillableReadonlySelectors.
+    var readonlyOk = Boolean(ACTIVE_PORTAL && (ACTIVE_PORTAL.fillableReadonlySelectors || []).some(function (selector) {
+      try { return el.matches(selector); } catch (error) { return false; }
+    }));
+    if (!readonlyOk) return false;
+  }
   if (el.getAttribute && (el.getAttribute("aria-disabled") === "true" || el.getAttribute("aria-readonly") === "true")) return false;
   try {
     if (el.closest && el.closest("[inert]")) return false;
     if (el.matches && el.matches(":disabled")) return false;
   } catch (error) { /* non-DOM element */ }
   if (portalBlocks(el)) return false;
+  if (!insideAllowedContainer(el)) return false;
   // Chosen's own filter box is part of the widget; the select it fronts is the control.
   if (!ACTIVE_PORTAL && el.closest && el.closest(".chosen-container")) return false;
 
@@ -679,6 +946,7 @@ function getLightningLabel(el) {
  * @returns {Array<{element:Element, name:string, id:string, label:string, type:string, tagName:string, selector:string, autocomplete:string, title:string, required:boolean, placeholder:string, currentValue:string, hasValue:boolean, fieldsetLegend:string, nearestHeading:string, nearbyText:string, ariaDescribedby:string, options:Array<{value:string,text:string}>|null, visible:boolean, enabled:boolean}>}
  */
 function scanFormFields(opts) {
+  refreshActivePortal();
   var lean = !!(opts && (opts.lean || opts.mode === "lean"));
   var fillMode = true;
   if (opts && opts.mode === "full") fillMode = false;
@@ -1063,6 +1331,9 @@ function applySectionBoost(crmKey, section, score) {
 function matchScore(crmKey, fieldId, autocompleteValue, terminalToken, sectionKind) {
   // Prevent the shared-only key from claiming legal given-name fields in heuristic scoring.
   if (crmKey === "preferredGivenName") return 0;
+  // A portal may name keys that label matching must never claim there (for example
+  // deliberately unmapped education fields on UCB). Scoped to portals declaring them.
+  if (ACTIVE_PORTAL && (ACTIVE_PORTAL.labelBlockedKeys || []).indexOf(crmKey) >= 0) return 0;
   var nField = normalize(fieldId);
 
   // ── Reject empty or near-empty identifiers ───────────────────────
@@ -1595,7 +1866,10 @@ function parseDateParts(raw) {
 function parseNumericDateParts(raw) {
   if (!raw || typeof raw !== "string") return null;
   var s = raw.trim();
-  var iso = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+  // Anchored ISO date, optionally followed by a supported timestamp suffix only
+  // (T/space HH:MM with optional seconds, fraction and zone). A trailing extra
+  // digit or word ("2099-12-319") no longer parses as its valid prefix.
+  var iso = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})(?:[Tt ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:\s*(?:[Zz]|[+-]\d{2}:?\d{2}))?)?$/);
   if (iso) {
     return {
       y: iso[1],
@@ -1736,7 +2010,9 @@ function formatValueForField(el, value, meta) {
     }
   }
 
-  var parts = parseDateParts(value) || (isBirth ? parseCalendarDate(value) : null);
+  // Nearby date wording alone is not enough: an eight-digit passport number is not a date.
+  var isDateValue = isBirth || type === "date" || type === "datetime-local" || /Date|Year/.test((meta && meta.crmKey) || "");
+  var parts = parseDateParts(value) || (isDateValue ? parseCalendarDate(value) : null);
   if (!parts) return value;
 
   if (isMonthYear) {
@@ -1807,15 +2083,30 @@ function splitDateParts(raw) {
   return year ? { y: year[1], m: "", d: "" } : null;
 }
 
-function splitDateOption(select, part, kind) {
+function splitDateWanted(part, kind) {
   var number = String(parseInt(part, 10));
   var wanted = [part, number];
   if (kind === "month") wanted.push(SPLIT_MONTHS[number - 1], SPLIT_MONTHS[number - 1].slice(0, 3));
-  wanted = wanted.map(function (value) { return String(value).toLowerCase(); });
+  return wanted.map(function (value) { return String(value).toLowerCase(); });
+}
+
+function splitDateOption(select, part, kind) {
+  var wanted = splitDateWanted(part, kind);
   return Array.from(select.options).find(function (option) {
     return wanted.indexOf(String(option.value).trim().toLowerCase()) >= 0 ||
       wanted.indexOf(String(option.textContent).trim().toLowerCase()) >= 0;
   }) || null;
+}
+
+// True when the currently selected option itself represents the copied part,
+// even if it is not the first option with that value/text (duplicate options).
+function splitDateSelectedMatches(select, part, kind) {
+  if (!select || select.selectedIndex < 0) return false;
+  var current = select.options[select.selectedIndex];
+  if (!current) return false;
+  var wanted = splitDateWanted(part, kind);
+  return wanted.indexOf(String(current.value).trim().toLowerCase()) >= 0 ||
+    wanted.indexOf(String(current.textContent).trim().toLowerCase()) >= 0;
 }
 
 /**
@@ -1835,30 +2126,113 @@ function splitDateSelect(selector) {
  * Generic matching never touches these selects (portals block them), because ids such as
  * Greenwich #bday_* mean date of birth on one page and employment start on another.
  */
-function fillSplitDates(fieldMap, filled) {
+function fillSplitDates(fieldMap, filled, blockedKeys) {
   var specs = (ACTIVE_PORTAL && ACTIVE_PORTAL.splitDates) || [];
   var here = location.pathname + location.search;
+  // All parts or nothing is opt-in per portal (atomicSplitDates). Portals without the flag
+  // keep the long-standing behaviour: each part that has a CRM value and a matching option
+  // fills, and staff finish the rest (month/year education dates on Greenwich, for example).
+  var atomic = Boolean(ACTIVE_PORTAL && ACTIVE_PORTAL.atomicSplitDates);
+  // The whole-group conflict pre-pass below is an explicit per-portal opt-in
+  // (`splitDateConflictGuard`, Bradford/Brunel/Bedfordshire/Cardiff only): a conflicting existing
+  // component then skips the group. Every other portal keeps the long-standing
+  // per-component behaviour (for example a staff-entered attendance day on
+  // Greenwich no longer blocks the copied month and year beside it).
+  var conflictGuard = Boolean(ACTIVE_PORTAL && ACTIVE_PORTAL.splitDateConflictGuard);
   specs.forEach(function (spec) {
+    // A record or conflict block on this key leaves its whole date group alone, like
+    // every other key in that block. Portals declaring neither resolve to no blocks.
+    if (blockedKeys && (blockedKeys.has(spec.key) || (spec.guardKey && blockedKeys.has(spec.guardKey)))) return;
+    // A split-date group gated by the portal's testBodyGate (for example a test
+    // date) fills only while the page's selected exam matches the copied test,
+    // the same gate ordinary test scores already obey in autofillPage.
+    var testGateKeys = (ACTIVE_PORTAL && ACTIVE_PORTAL.testBodyGate && ACTIVE_PORTAL.testBodyGate.keys) || [];
+    if (testGateKeys.indexOf(spec.key) >= 0 && !testBodyGatePasses(fieldMap, spec.key, null)) return;
+    // A branch-gated split group (Cardiff block-1 award date) fills only while the
+    // same obtained/pending condition that gates ordinary controls holds for the
+    // copied record, evaluated on the CRM end date like controlGateBlocks.
+    if (spec.branchGate === "obtainedQualification" || spec.branchGate === "pendingQualification") {
+      var branchParts = validatedGridDateParts(fieldMap[spec.dateKey || "endDate"]);
+      if (!branchParts) return;
+      var branchInPast = gridDateInPast(branchParts, new Date());
+      if (spec.branchGate === "obtainedQualification" && !branchInPast) return;
+      if (spec.branchGate === "pendingQualification" && branchInPast) return;
+    }
+    if (spec.requiresChecked && !checkedRadioMatches(spec.requiresChecked)) return;
     var onPage = new RegExp(spec.page).test(here);
     var parts = splitDateParts(fieldMap[spec.key]);
     if (!parts) return;
-    [["day", parts.d], ["month", parts.m], ["year", parts.y]].forEach(function (entry) {
+    if (/approx|estimated|circa|around|before|tentative/i.test(String(fieldMap[spec.key] || ""))) return;
+    // A passport expiry box gated by its portal fills only when the valid-passport check
+    // passes (LSBU: possession evidence plus an unexpired expiry) and no passport value
+    // already on the page belongs to a different passport. Other specs are unaffected.
+    if (spec.requiresValidPassport) {
+      var specPassportSuffix = passportSuffixForKey(spec.key);
+      var specPassportView = passportRecordView(fieldMap, specPassportSuffix);
+      if (validPassportAnswer(specPassportView) !== "Yes" || passportPageConflicts(specPassportView, specPassportSuffix)) return;
+    }
+    var resolved = [];
+    var abandoned = false;
+    var entries = [["day", parts.d], ["month", parts.m], ["year", parts.y]];
+    // Opt-in portals only (`splitDateConflictGuard`): a split-date group never mixes
+    // a copied part with a conflicting part already on the page — any populated
+    // component that disagrees with the copied component (or that the copied date
+    // does not hold) leaves the whole group for staff, so a copied month can never
+    // join a conflicting existing year. Disabled-but-populated components count
+    // too: a conflicting disabled year must not gain copied editable parts beside
+    // it. The comparison tests the selected option itself against the same
+    // wanted values the lookup uses, so duplicate options representing the
+    // same part agree; live duplicate option codes remain a live-test check.
+    if (conflictGuard) {
+      var groupConflict = false;
+      for (var g = 0; g < entries.length && !groupConflict; g++) {
+        var gSelector = spec[entries[g][0]];
+        if (!gSelector) continue;
+        var gSelect = splitDateSelect(gSelector);
+        if (!gSelect || gSelect.tagName !== "SELECT") continue;
+        if (!insideAllowedContainer(gSelect)) continue;
+        if (spec.visibleOnly && !isShown(gSelect)) continue;
+        if (!spec.anyPage && !onPage && !(spec.form && gSelect.form && new RegExp(spec.form).test(gSelect.form.action))) continue;
+        var gCurrent = gSelect.options[gSelect.selectedIndex];
+        var gPlaceholder = !gSelect.value || (gSelect.selectedIndex === 0 &&
+          /^(month|year|day|select\b.*|choose\b.*|-+|)$/i.test(String(gCurrent && gCurrent.textContent || "").trim()));
+        if (gPlaceholder) continue;
+        if (!entries[g][1] || !splitDateSelectedMatches(gSelect, entries[g][1], entries[g][0])) groupConflict = true;
+      }
+      if (groupConflict) return;
+    }
+    for (var e = 0; e < entries.length && !abandoned; e++) {
+      var entry = entries[e];
       var selector = spec[entry[0]];
-      if (!selector || !entry[1]) return;
+      if (!selector) continue;
+      var fail = function () { if (atomic) abandoned = true; };
+      if (!entry[1]) { fail(); continue; }
       var select = splitDateSelect(selector);
-      if (!select || select.tagName !== "SELECT" || select.disabled) return;
+      if (!select || select.tagName !== "SELECT" || select.disabled) { fail(); continue; }
       // A spec flagged visibleOnly leaves a select of a branch the page has not revealed.
-      if (spec.visibleOnly && !isShown(select)) return;
+      if (spec.visibleOnly && !isShown(select)) { fail(); continue; }
+      if (!insideAllowedContainer(select)) { fail(); continue; }
       // A page reached by saving the previous one keeps that save's address, so the form it posts to
       // says which screen this is.
-      if (!spec.anyPage && !onPage && !(spec.form && select.form && new RegExp(spec.form).test(select.form.action))) return;
+      if (!spec.anyPage && !onPage && !(spec.form && select.form && new RegExp(spec.form).test(select.form.action))) { fail(); continue; }
       var current = select.options[select.selectedIndex];
       var placeholder = !select.value || (select.selectedIndex === 0 &&
         /^(month|year|day|select\b.*|choose\b.*|-+|)$/i.test(String(current && current.textContent || "").trim()));
-      if (!placeholder) return;
+      if (!placeholder) { fail(); continue; }
       var option = splitDateOption(select, entry[1], entry[0]);
-      if (option && applySelectOption(select, option)) {
-        filled.push({ name: spec.key, value: entry[1], fieldName: select.id || select.name || "", fieldLabel: entry[0], score: 1000, matchReason: "Split date" });
+      if (!option) { fail(); continue; }
+      resolved.push({ select: select, option: option, part: entry[0], value: entry[1] });
+      if (!atomic) {
+        var doneOne = resolved.pop();
+        if (applySelectOption(doneOne.select, doneOne.option)) {
+          filled.push({ name: spec.key, value: doneOne.value, fieldName: doneOne.select.id || doneOne.select.name || "", fieldLabel: doneOne.part, score: 1000, matchReason: "Split date" });
+        }
+      }
+    }
+    if (abandoned) return;
+    resolved.forEach(function (done) {
+      if (applySelectOption(done.select, done.option)) {
+        filled.push({ name: spec.key, value: done.value, fieldName: done.select.id || done.select.name || "", fieldLabel: done.part, score: 1000, matchReason: "Split date" });
       }
     });
   });
@@ -1978,15 +2352,209 @@ function setRadioGroupValue(el, value, crmKey) {
   }
 }
 
+/**
+ * A text-date format the active portal declares for one CRM key and control
+ * (`textDateFormats: [{key, selector, format}]`, live-verified format strings such as
+ * "YYYY-MM-DD", "MM-YYYY" or "MM/DD/YYYY"). Returns the formatted date, or null when the CRM
+ * value lacks a component the format needs, so the control stays blank instead of holding a
+ * date in the wrong shape. Portals without the declaration are unaffected.
+ */
+function portalTextDate(el, value, crmKey) {
+  var specs = (ACTIVE_PORTAL && ACTIVE_PORTAL.textDateFormats) || [];
+  for (var i = 0; i < specs.length; i++) {
+    var spec = specs[i];
+    if (spec.key !== crmKey) continue;
+    if (spec.selector) {
+      var matches = false;
+      try { matches = el.matches(spec.selector); } catch (error) { /* invalid selector */ }
+      if (!matches) continue;
+    }
+    var parts = splitDateParts(value);
+    if (!parts) return null;
+    if (parts.y && Number(parts.y) < 1900) return null;
+    if (/approx|estimated|circa|around|before|tentative/i.test(String(value || ""))) return null;
+    var timeMatch = String(value || "").match(/[Tt ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?\s*(Z|[+-](\d{2}):?(\d{2}))?/);
+    if (timeMatch && (Number(timeMatch[1]) > 23 || Number(timeMatch[2]) > 59 || (timeMatch[3] && Number(timeMatch[3]) > 59) || (timeMatch[5] && (Number(timeMatch[6]) > 59 || Number(timeMatch[5]) * 60 + Number(timeMatch[6]) > 840)))) return null;
+    var need = {
+      "YYYY-MM-DD": ["y", "m", "d"], "YYYY/MM/DD": ["y", "m", "d"],
+      "DD/MM/YYYY": ["y", "m", "d"], "DD-MM-YYYY": ["y", "m", "d"], "MM/DD/YYYY": ["y", "m", "d"],
+      "D/M/YYYY": ["y", "m", "d"],
+      "YYYY-MM": ["y", "m"], "MM-YYYY": ["y", "m"], "MM/YYYY": ["y", "m"],
+    }[spec.format];
+    if (!need || need.some(function (part) { return !parts[part]; })) return null;
+    // Padded tokens first (DD/MM), then any bare D or M token unpadded (D/M/YYYY).
+    return spec.format
+      .replace("YYYY", parts.y).replace("DD", parts.d).replace("MM", parts.m)
+      .replace(/D(?![A-Za-z])/, String(parseInt(parts.d, 10)))
+      .replace(/M(?![A-Za-z])/, String(parseInt(parts.m, 10)));
+  }
+  return null;
+}
+
+/** True when this control is on the portal's list of controls whose page default is not an answer. */
+function isUnansweredDefault(el) {
+  var selectors = (ACTIVE_PORTAL && ACTIVE_PORTAL.unansweredDefaults) || [];
+  return selectors.some(function (selector) {
+    try { return el.matches(selector); } catch (error) { return false; }
+  });
+}
+
+/**
+ * The national part of a phone number for a box that holds only the national part beside a
+ * dial code the page shows. The dial code is read from the field's own text ("Mobile +44 ...").
+ * A CRM number whose country code differs from the shown dial code, or a national-format number
+ * beside a non-UK dial code, returns null so the control stays blank for staff to reconcile.
+ */
+function nationalPhonePart(el, value) {
+  var fieldText = "";
+  try {
+    var host = el.closest && (el.closest(".field") || el.parentElement);
+    fieldText = host ? (host.textContent || "") : "";
+  } catch (error) { /* ignore */ }
+  var dialHit = fieldText.replace(/\s+/g, " ").match(/\+(\d{1,3})\b/);
+  if (!dialHit) return null;
+  var dial = dialHit[1];
+  var raw = String(value || "").trim();
+  var digits = raw.replace(/[^\d+]/g, "");
+  if (digits.indexOf("+") === 0 || digits.indexOf("00") === 0) {
+    var withCode = digits.indexOf("+") === 0 ? digits.slice(1) : digits.slice(2);
+    if (withCode.indexOf(dial) !== 0) return null;
+    var national = withCode.slice(dial.length).replace(/^0/, "");
+    return national.length >= 6 ? national : null;
+  }
+  var plain = digits.replace(/[^\d]/g, "");
+  if (dial !== "44" || plain.indexOf("0") !== 0) return null;
+  var ukNational = plain.replace(/^0/, "");
+  return ukNational.length >= 6 ? ukNational : null;
+}
+
+/**
+ * The selected mode of a UK/International phone prefix select beside a phone box:
+ * "uk", "international", or "" when no such select can be read. The select beside
+ * the box wins; otherwise the one select on the page whose options are exactly
+ * UK and International counts. Used only where a portal declares phoneModeGate.
+ */
+function phonePrefixMode(el) {
+  var readMode = function (select) {
+    if (!select || select.tagName !== "SELECT" || !select.options) return "";
+    var seen = {};
+    var labels = [];
+    for (var i = 0; i < select.options.length; i++) {
+      var label = normalize(select.options[i].textContent || select.options[i].value || "");
+      if (label && !seen[label]) { seen[label] = true; labels.push(label); }
+    }
+    if (labels.length !== 2 || !seen.uk || !seen.international) return "";
+    var current = select.options[select.selectedIndex];
+    var chosen = normalize(current ? (current.textContent || current.value || "") : "");
+    return chosen === "uk" ? "uk" : chosen === "international" ? "international" : "";
+  };
+  var host = el;
+  for (var depth = 0; depth < 8 && host; depth++) {
+    host = host.parentElement;
+    if (!host || !host.querySelectorAll) continue;
+    var selects = host.querySelectorAll("select");
+    for (var s = 0; s < selects.length; s++) {
+      var mode = readMode(selects[s]);
+      if (mode) return mode;
+    }
+  }
+  var pageSelects = document.querySelectorAll("select");
+  var found = "";
+  for (var p = 0; p < pageSelects.length; p++) {
+    var pageMode = readMode(pageSelects[p]);
+    if (pageMode) {
+      if (found) return "";
+      found = pageMode;
+    }
+  }
+  return found;
+}
+
+/**
+ * The digits to write into a national phone box beside a staff-set UK/International
+ * prefix select, or null when the CRM number format does not verify against the
+ * selected mode. UK mode takes only a verified UK number (+44, 0044, a bare 44
+ * number, or a trunk 0 number) and keeps the existing national conversion.
+ * International mode takes only a + or 00 international number. Anything else
+ * stays blank for staff, so a foreign number can never land in a UK-mode box.
+ */
+function modeGatedPhonePart(el, value) {
+  var mode = phonePrefixMode(el);
+  if (!mode) return null;
+  var raw = String(value || "").trim();
+  // Words or second numbers ("ext 4", "a / b") would be glued onto the number.
+  if (/[^\d+\s().\-]/.test(raw)) return null;
+  var cleaned = raw.replace(/[^\d+]/g, "");
+  var digits = cleaned.replace(/\+/g, "");
+  if (mode === "uk") {
+    if (cleaned.indexOf("+44") === 0 || /^0044/.test(cleaned)) {
+      var afterCode = cleaned.indexOf("+44") === 0 ? digits.slice(2) : digits.slice(4);
+      var nationalUk = afterCode.replace(/^0/, "");
+      return /^\d{10}$/.test(nationalUk) ? nationalUk : null;
+    }
+    var plainDigits = digits.replace(/\+/g, "");
+    if (/^0\d{10}$/.test(plainDigits)) return plainDigits;
+    if (/^44\d{10}$/.test(plainDigits)) return plainDigits.slice(2);
+    return null;
+  }
+  if (cleaned.indexOf("+") === 0 || /^00\d/.test(cleaned)) {
+    var intlDigits = cleaned.indexOf("+") === 0 ? digits : digits.slice(2);
+    return intlDigits.length >= 7 && intlDigits.length <= 15 ? intlDigits : null;
+  }
+  return null;
+}
+
 async function setElementValue(el, value, meta) {
   var tagName = el.tagName.toLowerCase();
   var type = (el.getAttribute("type") || "text").toLowerCase();
   var crmKey = (meta && meta.crmKey) || "";
-  value = formatValueForField(el, value, meta || {});
+
+  // A declared text-date format is authoritative for its control: an incomplete CRM date
+  // writes nothing rather than a date in the wrong shape.
+  var declaredDate = null;
+  var hasDeclaredDate = !!(ACTIVE_PORTAL && ACTIVE_PORTAL.textDateFormats &&
+    ACTIVE_PORTAL.textDateFormats.some(function (spec) { return spec.key === crmKey; }));
+  if (hasDeclaredDate && (tagName === "input" || tagName === "textarea") && type !== "radio" && type !== "checkbox") {
+    declaredDate = portalTextDate(el, value, crmKey);
+    if (declaredDate === null) {
+      // The spec may name a different control; only refuse when this control is one it names.
+      var named = (ACTIVE_PORTAL.textDateFormats || []).some(function (spec) {
+        if (spec.key !== crmKey) return false;
+        if (!spec.selector) return true;
+        try { return el.matches(spec.selector); } catch (error) { return false; }
+      });
+      if (named) return false;
+    }
+  }
+  value = declaredDate !== null ? declaredDate : formatValueForField(el, value, meta || {});
+
+  // A UK-postcode box on a portal that declares postcodeUkOnly never takes a non-UK postcode.
+  if (ACTIVE_PORTAL && ACTIVE_PORTAL.postcodeUkOnly &&
+    (crmKey === "postcode" || crmKey === "permanentPostcode") &&
+    !UK_POSTCODE.test(String(value || "").trim())) {
+    return false;
+  }
+
+  // A national-only phone box beside a shown dial code takes only the national part, and only
+  // when the CRM number's country code is that dial code.
+  if (ACTIVE_PORTAL && (ACTIVE_PORTAL.nationalPhoneSelectors || []).some(function (selector) {
+      try { return el.matches(selector); } catch (error) { return false; }
+    }) && (crmKey === "phone" || crmKey === "emergencyPhone")) {
+    var nationalPart = nationalPhonePart(el, value);
+    if (nationalPart === null) return false;
+    value = nationalPart;
+  }
 
   // A portal value map is authoritative: a CRM value it omits writes nothing to any control.
+  // Exception: on a strictCountryOptions portal, a country value the map does not name may
+  // still fill when it resolves to a known country; the strict picker then decides by
+  // resolution or unique exact label (the map exists there only to name special labels).
   var mappedOptions = portalValueMap(crmKey, value);
-  if (mappedOptions && !mappedOptions.length) return false;
+  if (mappedOptions && !mappedOptions.length) {
+    var strictCountryExempt = ACTIVE_PORTAL && ACTIVE_PORTAL.strictCountryOptions && isCountryKey(crmKey) &&
+      resolveCountry(value, crmKey === "nationality" || crmKey === "countryOfBirth");
+    if (!strictCountryExempt) return false;
+  }
 
   // National phone digits only when filling Ulster Phone/Mobile (country code separate)
   if ((!ACTIVE_PORTAL || ACTIVE_PORTAL.phoneKeepsDialPrefix) &&
@@ -1997,12 +2565,20 @@ async function setElementValue(el, value, meta) {
     var ukNational = intlPhone.indexOf("+44") === 0 && !(ACTIVE_PORTAL && ACTIVE_PORTAL.phoneKeepsUkPrefix);
     value = ukNational ? "0" + intlPhone.slice(3).replace(/^0/, "") : intlPhone;
   } else if ((crmKey === "phone" || crmKey === "emergencyPhone") && (type === "tel" || type === "text")) {
+    // A portal with a staff-set UK/International prefix beside the box (phoneModeGate)
+    // writes only a number whose format verifies against the selected mode.
+    if (ACTIVE_PORTAL && ACTIVE_PORTAL.phoneModeGate) {
+      var modePart = modeGatedPhonePart(el, value);
+      if (modePart === null) return false;
+      value = modePart;
+    } else {
     var rawPhone = String(value).trim();
     if (rawPhone.indexOf("+44") === 0) rawPhone = rawPhone.slice(3);
     else if (/^0044/.test(rawPhone)) rawPhone = rawPhone.slice(4);
     value = rawPhone.replace(/[^\d]/g, "");
     // Strip country code 44 if CRM stored 4477… (12+ digits)
     if (value.indexOf("44") === 0 && value.length >= 12) value = value.slice(2);
+    }
   }
 
   // Skip checkbox for MVP. Radios supported for Ulster Yes/No + fee method.
@@ -2038,8 +2614,26 @@ async function setElementValue(el, value, meta) {
     // A country list may print "Korea, Republic of [KR]" for South Korea. Offer every alias of the
     // country and read the option without its punctuation and code, so those labels still match.
     var countryList = isCountryKey(crmKey);
-    var wantedCountry = countryList ? resolveCountry(value, false) : "";
+    var wantedCountry = countryList ? resolveCountry(value, crmKey === "nationality") : "";
     if (countryList) countryAliases(value).forEach(function (alias) { if (candidates.indexOf(alias) === -1) candidates.push(alias); });
+
+    // A portal that declares strictCountryOptions gates its country lists: only an option that
+    // resolves to the CRM country, or a uniquely exact declared label, may be chosen. Options
+    // the country table does not know (historical names, territories) never win by prefix.
+    if (ACTIVE_PORTAL && ACTIVE_PORTAL.strictCountryOptions && countryList) {
+      // Country of birth is derived from nationality, so its CRM text may be a demonym.
+      var strictWanted = wantedCountry || resolveCountry(value, crmKey === "countryOfBirth");
+      var strictPicked = pickStrictCountryOption(
+        options, value, candidates, crmKey, strictWanted,
+        portalValueMap(crmKey, value), isPlaceholderOption,
+        function (o) { return o.text; }, function (o) { return o.value; }
+      );
+      return strictPicked ? applySelectOption(el, strictPicked) : false;
+    }
+
+    var exactOnly = ((ACTIVE_PORTAL && ACTIVE_PORTAL.exactOnlySelects) || []).some(function (selector) {
+      try { return el.matches(selector); } catch (error) { return false; }
+    });
     var bestOpt = null;
     var bestSc = 0;
     for (var oi = 0; oi < options.length; oi++) {
@@ -2056,8 +2650,11 @@ async function setElementValue(el, value, meta) {
       for (var ci = 0; ci < candidates.length; ci++) {
         var sc1 = scoreComboboxOption(normalize(candidates[ci]), ot);
         var sc2 = scoreComboboxOption(normalize(candidates[ci]), ov);
-        var sc = Math.max(sc1, sc2);
-        if (otPlain) sc = Math.max(sc, scoreComboboxOption(plainWords(candidates[ci]), otPlain));
+        // Exact-only selects match on the displayed label alone: an option whose
+        // value matches but whose label differs (Manchester test type) must not
+        // be written, since downstream gates read the label.
+        var sc = exactOnly ? sc1 : Math.max(sc1, sc2);
+        if (!exactOnly && otPlain) sc = Math.max(sc, scoreComboboxOption(plainWords(candidates[ci]), otPlain));
         // A short country alias ("UK", "UAE") is an abbreviation, never a prefix: "UK" must not
         // pick "Ukraine". It counts only on an exact match.
         if (isCountryKey(crmKey) && normalize(candidates[ci]).length <= 3 && sc < 100) sc = 0;
@@ -2068,6 +2665,11 @@ async function setElementValue(el, value, meta) {
       }
     }
     if (bestOpt && bestSc >= 55) {
+      // A catalogue select the portal declares exactOnly takes only an exact label match.
+      var exactOnly = ((ACTIVE_PORTAL && ACTIVE_PORTAL.exactOnlySelects) || []).some(function (selector) {
+        try { return el.matches(selector); } catch (error) { return false; }
+      });
+      if (exactOnly && bestSc < 100) return false;
       return applySelectOption(el, bestOpt);
     }
 
@@ -2095,6 +2697,43 @@ async function setElementValue(el, value, meta) {
       window.HTMLInputElement.prototype,
       "value"
     );
+    // A native datalist input on a portal declaring datalistInputs is decided BEFORE
+    // any value or event touches the box: the pick must be a datalist option whose
+    // complete label equals the CRM value (a country value may resolve from a demonym
+    // to the option's country name), on the one birth-country question only. Any other
+    // key, label or value writes nothing at all, so no framework state can pick up a
+    // rejected text. Portals without the flag are unaffected.
+    if (ACTIVE_PORTAL && ACTIVE_PORTAL.datalistInputs && el.getAttribute("list")) {
+      var datalist = document.getElementById(el.getAttribute("list"));
+      var datalistOptions = datalist ? Array.prototype.slice.call(datalist.options || []) : [];
+      var labelOfOption = function (opt) { return String((opt && (opt.value || opt.textContent)) || "").trim(); };
+      var wantedLabels = [value];
+      if (crmKey === "countryOfBirth") {
+        var resolvedCountry = resolveCountry(value, true);
+        if (resolvedCountry) wantedLabels.push(resolvedCountry);
+      }
+      var datalistLabel = plainWords(
+        (meta && meta.label) || el.getAttribute("aria-label") ||
+        (el.labels && el.labels[0] && (el.labels[0].innerText || el.labels[0].textContent)) || ""
+      );
+      var datalistPick = null;
+      if (crmKey === "countryOfBirth" && datalistLabel.indexOf("birth") >= 0) {
+        for (var oi3 = 0; oi3 < datalistOptions.length && !datalistPick; oi3++) {
+          var optLabel = labelOfOption(datalistOptions[oi3]);
+          if (!optLabel) continue;
+          for (var wi = 0; wi < wantedLabels.length; wi++) {
+            if (plainWords(optLabel) === plainWords(wantedLabels[wi])) { datalistPick = optLabel; break; }
+          }
+        }
+      }
+      if (!datalistPick) return false;
+      if (nativeInputValueSetter && nativeInputValueSetter.set) nativeInputValueSetter.set.call(el, datalistPick);
+      else el.value = datalistPick;
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+      el.dispatchEvent(new Event("change", { bubbles: true }));
+      el.dispatchEvent(new Event("blur", { bubbles: true }));
+      return String(el.value || "").trim() === datalistPick;
+    }
     if (nativeInputValueSetter && nativeInputValueSetter.set) {
       nativeInputValueSetter.set.call(el, value);
     } else {
@@ -2176,6 +2815,82 @@ function optionCountry(label) {
   return "";
 }
 
+/**
+ * The country a strict-gated option names: its own name, a table alias, a demonym on a
+ * nationality list, or the core before a trailing qualifier such as "(People's Republic of)".
+ * "" when the option names nothing the table knows (a historical name or territory).
+ */
+function strictOptionCountry(label, crmKey) {
+  var raw = String(label || "").trim();
+  var core = raw.replace(/\s*\([^)]*\)\s*$/, "").replace(/\s*\[[^\]]*\]\s*$/, "").trim();
+  var bases = [raw, core];
+  for (var i = 0; i < bases.length; i++) {
+    var text = bases[i];
+    if (!text) continue;
+    var comma = text.indexOf(",");
+    var spellings = comma > 0 ? [text, text.slice(comma + 1) + " " + text.slice(0, comma)] : [text];
+    for (var s = 0; s < spellings.length; s++) {
+      var country = countryOwnName(spellings[s]) || resolveCountry(spellings[s], false) ||
+        (crmKey === "nationality" ? resolveCountry(spellings[s], true) : "");
+      if (country) return country;
+    }
+  }
+  return "";
+}
+
+/**
+ * The one option a strict country list may take for a CRM value, or null. Eligible options
+ * resolve to the wanted country or match a candidate label exactly. With several eligible
+ * options only a unique exact match (the CRM value itself, or a declared portal valueMap
+ * label) wins; an unknown CRM country with no declared label never fills. An option that
+ * resolves to a different known country is never eligible, even when a shared alias (for
+ * example "Congo", an alias of both Congos) makes its label a candidate: with no DRC
+ * option in the list the control stays blank rather than take Congo. An option resolving
+ * to no known country (a declared mapped label such as the long UK label) stays eligible
+ * only on an exact candidate match, under the uniqueness rules below.
+ */
+function pickStrictCountryOption(list, rawValue, candidates, crmKey, wantedCountry, mappedCandidates, isPlaceholder, textOf, valueOf) {
+  var candPlains = candidates.map(function (c) { return plainWords(c); });
+  var eligible = [];
+  list.forEach(function (item) {
+    if (isPlaceholder(item)) return;
+    var text = textOf(item) || "";
+    var val = valueOf(item) || "";
+    var resolved = strictOptionCountry(text, crmKey);
+    if (wantedCountry && resolved && resolved !== wantedCountry) return;
+    var exactCand = candPlains.indexOf(plainWords(text)) >= 0 || candPlains.indexOf(plainWords(val)) >= 0;
+    if ((wantedCountry && resolved === wantedCountry) || exactCand) {
+      eligible.push({ item: item, exactCand: exactCand });
+    }
+  });
+  if (!wantedCountry && !mappedCandidates) {
+    var exactOnly = eligible.filter(function (e) { return e.exactCand; });
+    return exactOnly.length === 1 ? exactOnly[0].item : null;
+  }
+  if (!eligible.length) return null;
+  if (eligible.length === 1) return eligible[0].item;
+  var rawPlain = plainWords(rawValue);
+  var rawExact = eligible.filter(function (e) {
+    return plainWords(textOf(e.item)) === rawPlain || plainWords(valueOf(e.item)) === rawPlain;
+  });
+  if (rawExact.length === 1) return rawExact[0].item;
+  // Several labels can name one country (a plain name beside a qualified variant): the
+  // option whose text is the country's own name is the plain one.
+  var canonicalExact = eligible.filter(function (e) {
+    return plainWords(textOf(e.item)) === plainWords(wantedCountry);
+  });
+  if (canonicalExact.length === 1) return canonicalExact[0].item;
+  if (mappedCandidates && mappedCandidates.length) {
+    var mapPlains = mappedCandidates.map(function (c) { return plainWords(c); });
+    var mappedExact = eligible.filter(function (e) {
+      return mapPlains.indexOf(plainWords(textOf(e.item))) >= 0 ||
+        mapPlains.indexOf(plainWords(valueOf(e.item))) >= 0;
+    });
+    if (mappedExact.length === 1) return mappedExact[0].item;
+  }
+  return null;
+}
+
 /** A country's own name followed by every alias the country table holds for it. */
 function countryAliases(text) {
   var country = resolveCountry(text, false);
@@ -2190,7 +2905,8 @@ function countryAliases(text) {
 function isCountryKey(crmKey) {
   return crmKey === "studyCountry" || crmKey === "countryName" || crmKey === "employmentCountry" ||
     crmKey === "permanentCountry" || crmKey === "passportIssueNation" || crmKey === "countryOfBirth" ||
-    crmKey === "currentDomicile" || crmKey === "visaCountry" || crmKey === "visaRefusalCountry";
+    crmKey === "currentDomicile" || crmKey === "visaCountry" || crmKey === "visaRefusalCountry" ||
+    crmKey === "nationality" || crmKey === "citizenshipCountry";
 }
 
 /**
@@ -2264,7 +2980,12 @@ function expandComboboxCandidates(crmKey, value) {
     }
     if (/distinction/.test(n)) add("Distinction");
     if (/merit/.test(n)) add("Merit");
-    if (/pass/.test(n)) add("Pass");
+    // Negation-aware (Batch B review): "Not Passed" / "Failed" / "Unsuccessful" must
+    // never offer a "Pass" candidate (an exact PASS hit on a result select would be a
+    // wrong-value fill). Negated grades add no candidate of their own here: no fail
+    // label is guessed, so the raw CRM grade stands for staff (a portal's Other-grade
+    // textbox takes it verbatim). Genuine pass values keep the previous expansion.
+    if (/pass/.test(n) && !/(\b(not|no|never|without|did not|didn't|didnt)\s+(a\s+|the\s+)?(pass|passed|passing)\b|\bfail|unsuccessful|unpassed|\bnon pass\b)/.test(n)) add("Pass");
     if (/unclassified/.test(n)) add("Unclassified");
     if (/aegrotat/.test(n)) add("Aegrotat");
     if (/commendation/.test(n)) add("Commendation");
@@ -2969,6 +3690,14 @@ function plainWords(text) {
     .replace(/&/g, " and ").replace(/[^a-z0-9]+/g, " ").trim();
 }
 
+// Exam-name identity key for testBodyGate.otherNameSelector: NFKC-folded and
+// stripped to Unicode letters/numbers, so punctuation/spacing variants match
+// ("P.T.E. Core" = "PTE Core") while distinguishing characters survive
+// (e.g. Japanese Eiken grade names that plainWords would reduce to the digit).
+function examNameKey(text) {
+  return String(text || "").normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
+}
+
 var COUNTRY_LOOKUP = null;
 
 function countryLookup() {
@@ -3097,8 +3826,299 @@ function categoryAnswer(key, map) {
   return exact || spec.fallback || "";
 }
 
+/**
+ * Split a street line whose first comma part starts with a house number ("12 Baker Street,
+ * Marylebone") into {house, name}. A first part that does not start with a number token gives
+ * no house number, and the whole line stays the street name.
+ */
+function houseStreetParts(locationText) {
+  var text = crmText(locationText);
+  var parts = text.split(",").map(function (part) { return part.trim(); }).filter(Boolean);
+  if (!parts.length) return { house: "", name: "" };
+  var tokens = parts[0].split(/\s+/).filter(Boolean);
+  var first = tokens[0] || "";
+  if (!/^(\d{1,6}[A-Za-z]?|\d{1,6}\/\d{1,6})$/.test(first)) return { house: "", name: text };
+  var rest = tokens.slice(1).join(" ");
+  var nameParts = (rest ? [rest] : []).concat(parts.slice(1));
+  return { house: first, name: nameParts.join(", ") };
+}
+
+/** The country a text names anywhere in it (for example a previous-study record), or "". */
+function countryMentionedIn(text) {
+  var words = " " + plainWords(text) + " ";
+  var found = "";
+  COUNTRIES.forEach(function (row) {
+    if (found) return;
+    var name = row.split("|")[0];
+    if (words.indexOf(" " + plainWords(name) + " ") >= 0) found = name;
+  });
+  return found;
+}
+
+
+function passportSuffixForKey(key) {
+  var m = String(key || "").match(/^(.+?)([2-9])$/);
+  return m ? m[2] : "";
+}
+
+function passportRecordView(fieldMap, suffix) {
+  if (!suffix) return fieldMap;
+  var view = {};
+  Object.keys(fieldMap).forEach(function (k) {
+    if (k.length > suffix.length && k.slice(-suffix.length) === suffix) view[k.slice(0, -suffix.length)] = fieldMap[k];
+  });
+  return view;
+}
+
+/** Possession evidence for a passport claim: a Yes flag or a passport number, never when the flag says No. */
+function passportEvidence(map) {
+  var flag = crmYesNo(map.hasPassport);
+  if (flag === "no") return false;
+  return flag === "yes" || Boolean(crmText(map.passportNumber));
+}
+
+/**
+ * A "currently hold a valid passport" answer. Yes needs possession evidence plus an expiry
+ * known to month precision that has not passed. A past expiry, an unknown or bare-year
+ * expiry, and every other unsettled case stay blank for staff; an explicit No flag answers No.
+ */
+function validPassportAnswer(map) {
+  var flag = crmYesNo(map.hasPassport);
+  if (flag === "no") return "No";
+  if (!passportEvidence(map)) return "";
+  // The same parser that fills the split expiry selects decides validity, so every
+  // spelling it accepts ("2025/12/31" included) counts the same way here.
+  var parts = splitDateParts(map.passportExpiryDate);
+  if (!parts || !parts.y || !parts.m) return "";
+  var end = periodEnd(Number(parts.y), Number(parts.m), parts.d ? Number(parts.d) : null);
+  if (!end) return "";
+  return end.getTime() <= Date.now() ? "" : "Yes";
+}
+
+/**
+ * True when a passport value already on the page could belong to a different passport
+ * than the copied record, so no gated passport value may be filled beside it.
+ * Applies only where the portal declares `passportGateKeys`, and only to the controls
+ * and split-date specs that portal actually declares: an existing number must match
+ * the copied number, a populated issue-country selection must resolve (as the strict
+ * country picker resolves options) to the copied issue nation's country, and every
+ * populated issue/expiry part must match the copied part for that select, tested on
+ * the selected option itself. A populated value the copied record cannot confirm (no
+ * copied number, issue nation or part, or a different resolved country) is a conflict.
+ * Blank controls never conflict, and a missing control or spec is a no-op.
+ */
+function passportPageConflicts(fieldMap, suffix) {
+  if (!ACTIVE_PORTAL || !(ACTIVE_PORTAL.passportGateKeys || []).length) return false;
+  suffix = suffix || "";
+  var numberEl = null;
+  [].concat((ACTIVE_PORTAL.selectorOverrides || {})["passportNumber" + suffix] || []).forEach(function (selector) {
+    if (numberEl) return;
+    try { numberEl = document.querySelector(selector); } catch (error) { /* invalid selector */ }
+  });
+  var existingNumber = numberEl ? String(numberEl.value || "").trim() : "";
+  if (existingNumber) {
+    var copiedNumber = crmText(fieldMap.passportNumber);
+    var keyOf = function (text) { return String(text || "").replace(/[^a-z0-9]/gi, "").toUpperCase(); };
+    if (!copiedNumber || keyOf(existingNumber) !== keyOf(copiedNumber)) return true;
+  }
+  // Issue country: a populated non-placeholder selection the copied record cannot
+  // confirm (no copied issue nation, or a different resolved country) conflicts.
+  // An option resolving to no known country confirms only on an exact text match
+  // against the copied nation (or its resolved country), as in the strict picker.
+  var nationEl = null;
+  [].concat((ACTIVE_PORTAL.selectorOverrides || {})["passportIssueNation" + suffix] || []).forEach(function (selector) {
+    if (nationEl) return;
+    try { nationEl = document.querySelector(selector); } catch (error) { /* invalid selector */ }
+  });
+  if (nationEl && nationEl.tagName === "SELECT" && nationEl.selectedIndex >= 0) {
+    var nationCurrent = nationEl.options[nationEl.selectedIndex];
+    var nationPlaceholder = !String(nationEl.value || "").trim() || (nationEl.selectedIndex === 0 &&
+      /^(select\b.*|choose\b.*|please\b.*|-+|)$/i.test(String(nationCurrent && nationCurrent.textContent || "").trim()));
+    if (nationCurrent && !nationPlaceholder) {
+      var copiedNation = crmText(fieldMap.passportIssueNation);
+      if (!copiedNation) return true;
+      var copiedCountry = resolveCountry(copiedNation, false) || resolveCountry(copiedNation, true);
+      var shownText = crmText(nationCurrent.textContent || nationCurrent.value || "");
+      var shownCountry = strictOptionCountry(shownText, "passportIssueNation");
+      if (shownCountry) {
+        if (!copiedCountry || shownCountry !== copiedCountry) return true;
+      } else if (plainWords(shownText) !== plainWords(copiedNation) &&
+        plainWords(shownText) !== plainWords(copiedCountry)) return true;
+    }
+  }
+  // Issue and expiry split dates: the same whole-group part comparison for each
+  // spec the portal declares. The selected option itself must represent the copied
+  // part (splitDateSelectedMatches), so a duplicate option for the same part agrees.
+  var splitConflicts = function (key) {
+    var spec = (ACTIVE_PORTAL.splitDates || []).filter(function (entry) { return entry.key === key + suffix; })[0] || null;
+    if (!spec) return false;
+    var parts = splitDateParts(fieldMap[key]);
+    var entries = [["day", parts && parts.d], ["month", parts && parts.m], ["year", parts && parts.y]];
+    for (var i = 0; i < entries.length; i++) {
+      var selector = spec[entries[i][0]];
+      if (!selector) continue;
+      var select = null;
+      try { select = document.querySelector(selector); } catch (error) { /* invalid selector */ }
+      if (!select || select.tagName !== "SELECT") continue;
+      var current = select.options[select.selectedIndex];
+      if (!current) continue;
+      var placeholder = !String(select.value || "").trim() || (select.selectedIndex === 0 &&
+        /^(month|year|day|select\b.*|choose\b.*|-+|)$/i.test(String(current.textContent || "").trim()));
+      if (placeholder) continue;
+      if (!entries[i][1]) return true;
+      if (!splitDateSelectedMatches(select, entries[i][1], entries[i][0])) return true;
+    }
+    return false;
+  };
+  if (splitConflicts("passportIssueDate")) return true;
+  if (splitConflicts("passportExpiryDate")) return true;
+  return false;
+}
+
+/**
+ * Split a previous full name into first, middle and last parts. A particle surname after a
+ * clear given name ("Maria de la Cruz") stays whole as the last name, so it is never split
+ * into three names. A leading particle token is ambiguous (it may be a given name such as
+ * Ben in "Ben van der Berg", or the start of a surname), so a multi-token name that starts
+ * with one stays manual with no parts filled. A single token is the last name; two tokens
+ * are first and last.
+ */
+var SURNAME_PARTICLES = ("de|del|della|di|da|do|dos|das|du|des|le|la|el|van|vanden|vander|von|der|den|ten|ter|al|bin|ibn|ben|bar|af|av|zu|zum|zur").split("|");
+function previousNameParts(map) {
+  var tokens = crmText(map.previousName).split(/\s+/).filter(Boolean);
+  if (!tokens.length) return { first: "", middle: "", last: "" };
+  // A multi-token name starting with a particle token is ambiguous: the token may be a
+  // given name ("Ben van der Berg", "Al Smith") or a surname start ("de la Cruz" alone).
+  // Leave every part manual rather than putting the whole name in the surname box.
+  if (tokens.length > 1 && SURNAME_PARTICLES.indexOf(plainWords(tokens[0])) >= 0) {
+    return { first: "", middle: "", last: "" };
+  }
+  var surnameStart = -1;
+  for (var i = 1; i < tokens.length; i++) {
+    if (SURNAME_PARTICLES.indexOf(plainWords(tokens[i])) >= 0) { surnameStart = i; break; }
+  }
+  if (surnameStart > 0) {
+    return {
+      first: tokens[0],
+      middle: tokens.slice(1, surnameStart).join(" "),
+      last: tokens.slice(surnameStart).join(" "),
+    };
+  }
+  if (tokens.length === 1) return { first: "", middle: "", last: tokens[0] };
+  return {
+    first: tokens[0],
+    middle: tokens.length > 2 ? tokens.slice(1, -1).join(" ") : "",
+    last: tokens[tokens.length - 1],
+  };
+}
+
 var DERIVED_KEYS = {
   countryOfBirth: function (map) { return map.nationality; },
+  // Citizenship and passport country follow nationality (Approved Rules); the canonical country
+  // name is what a country list matches on.
+  citizenshipCountry: function (map) { return resolveCountry(map.nationality, true); },
+  houseNumber: function (map, parsed) { return houseStreetParts((parsed && parsed.location) || map.location).house; },
+  streetName: function (map, parsed) { return houseStreetParts((parsed && parsed.location) || map.location).name; },
+  hasPassport: function (map) { return validPassportAnswer(map); },
+  requiresUkVisa: function (map) {
+    // No only for a UK national. Every other case stays manual: a visa record in the
+    // CRM cannot settle whether a student visa is required for this application.
+    return resolveCountry(map.nationality, true) === "United Kingdom" ? "No" : "";
+  },
+  previousUkStudy: function (map) {
+    // Yes only from the structured study destination of a previous-study record naming
+    // the UK. Free text mentioning the UK, and study recorded for any other country,
+    // stay manual: neither proves where the previous study took place.
+    return resolveCountry(map.previousStudyDestination, false) === "United Kingdom" ? "Yes" : "";
+  },
+  qualificationDateType: function (map) {
+    // Same source as the date box it sits beside (the CRM end date), at month precision.
+    // A missing, bare-year, or unparseable end date leaves the radio manual.
+    var parts = splitDateParts(map.endDate);
+    if (!parts || !parts.y || !parts.m || Number(parts.y) < 1900) return "";
+    var endTime = String(map.endDate || "").match(/[Tt ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?\s*(Z|[+-](\d{2}):?(\d{2}))?/);
+    if (endTime && (Number(endTime[1]) > 23 || Number(endTime[2]) > 59 || (endTime[3] && Number(endTime[3]) > 59) || (endTime[5] && (Number(endTime[5]) * 60 + Number(endTime[6]) > 840)))) return "";
+    return endedInPast(map.endDate, new Date()) ? "DateObtained" : "ExpectedResultDate";
+  },
+  qualificationLevelCode: function (map) {
+    var text = crmText([map.degree, map.qualificationLevel, map.qualificationType].filter(crmText).join(" ")).toLowerCase();
+    if (!text && !crmText(map.major)) return "";
+    // Only a clear bachelor, master or doctoral degree name answers. Certificate or
+    // diploma wording rejects every level, so a Doctoral Certificate is never a
+    // doctoral degree; any other qualification name also stays manual for staff.
+    if (/\b(certificates?|diplomas?)\b/.test(text)) return "";
+    if (/\b(phd|dphil|doctorate|doctoral)\b|doctor of/.test(text)) return "PD";
+    if (/\b(masters?|msc|m\.?sc|ma|m\.?a|mba|meng|m\.?eng|llm|mphil|mres)\b/.test(text)) return "MA";
+    if (/\b(bachelors?|bsc|b\.?sc|ba|b\.?a|beng|b\.?eng|btech|b\.?tech|llb|bcom|bba|first degree)\b/.test(text)) return "BA";
+    return "";
+  },
+  canadianCitizen: function (map) {
+    var country = resolveCountry(map.nationality, true);
+    return country ? (country === "Canada" ? "Yes" : "No") : "";
+  },
+  euNational: function (map) {
+    var country = resolveCountry(map.nationality, true);
+    return country ? (EU_COUNTRIES.indexOf(country) >= 0 ? "Yes" : "No") : "";
+  },
+  isBritishOrIrishCitizen: function (map) {
+    var country = resolveCountry(map.nationality, true);
+    if (!country) return "";
+    return country === "United Kingdom" || country === "Ireland" ? "Yes" : "No";
+  },
+  hasFormerName: function (map) { return crmText(map.previousName) ? "Yes" : ""; },
+  previousFirstName: function (map) { return previousNameParts(map).first; },
+  previousMiddleName: function (map) { return previousNameParts(map).middle; },
+  previousLastName: function (map) { return previousNameParts(map).last; },
+  ukImmigrationStatus: function (map, parsed) {
+    var residence = resolveCountry(map.currentDomicile || map.countryName || (parsed && parsed.countryName), false);
+    var national = resolveCountry(map.nationality, true);
+    // An answer that claims a passport needs passport evidence (a passport number or a
+    // Yes flag), and never stands when the CRM flag says there is no passport.
+    if (residence === "United Kingdom" && national === "United Kingdom" && passportEvidence(map)) return "I live in the UK and have a British Passport";
+    if (residence && residence !== "United Kingdom") return "I do not live in the UK";
+    if (residence === "United Kingdom" && national && national !== "United Kingdom" && passportEvidence(map)) return "I live in the UK and have an International Passport";
+    return "";
+  },
+  englishQualificationChoice: function (map) {
+    // Exact exam names only, compared as the complete test name. A name that merely
+    // contains an exam word, and every other board's exam (Trinity included), stays blank.
+    var text = plainWords(map.englishTestName);
+    if (!text) return "";
+    if (text === "ielts" || text === "ielts academic") return "IELTS";
+    if (text === "toefl" || text === "toefl ibt") return "TOEFL";
+    if (text === "cae" || text === "c1 advanced" || text === "c1 advanced exam cae" ||
+      text === "cambridge c1 advanced" || text === "cambridge english c1 advanced" ||
+      text === "c1 advanced cambridge english qualification" ||
+      text === "c1 advanced exam cambridge english qualification") {
+      return "C1 Advanced Exam (CAE) Cambridge English qualification";
+    }
+    if (text === "fce" || text === "b2 first" || text === "b2 first fce" ||
+      text === "cambridge b2 first" || text === "cambridge english b2 first" ||
+      text === "b2 first cambridge english qualification" ||
+      text === "b2 first fce cambridge english qualification") {
+      return "B2 First/FCE Cambridge English qualification";
+    }
+    return "";
+  },
+  expectedAgeOnEnrolment: function (map) {
+    var dob = splitDateParts(map.dateOfBirth);
+    var startYear = crmText(map.preferredStartYear);
+    if (!dob || !dob.d || !/^\d{4}$/.test(startYear)) return "";
+    var monthText = crmText(map.preferredStartMonth).toLowerCase();
+    var month = 0;
+    if (/^\d{1,2}$/.test(monthText)) month = Number(monthText);
+    else if (monthText) {
+      var idx = SPLIT_MONTHS.findIndex(function (name) { return name.indexOf(monthText) === 0 || name.slice(0, 3) === monthText; });
+      if (idx >= 0) month = idx + 1;
+    }
+    if (!month || month < 1 || month > 12) return "";
+    // A birthday in the intake month itself is ambiguous (the enrolment day within the
+    // month is unknown), so the age stays blank for staff.
+    if (month === Number(dob.m)) return "";
+    var age = Number(startYear) - Number(dob.y);
+    if (month < Number(dob.m)) age -= 1;
+    return age >= 0 && age < 100 ? String(age) : "";
+  },
   currentDomicile: function (map, parsed) { return map.countryName || parsed.countryName; },
   preferredIntake: function (map) {
     return map.preferredStartMonth && map.preferredStartYear
@@ -3107,7 +4127,50 @@ var DERIVED_KEYS = {
   },
   holdsBritishPassport: function (map) {
     var country = resolveCountry(map.nationality, true);
+    // A portal whose passport pill autosaves and cannot be cleared (declared with
+    // passportPillRequiresEvidence) answers only what the CRM passport record
+    // establishes: an explicit no-passport flag answers No, and Yes needs both UK
+    // nationality and passport possession evidence. Every other case stays manual.
+    if (ACTIVE_PORTAL && ACTIVE_PORTAL.passportPillRequiresEvidence) {
+      if (crmYesNo(map.hasPassport) === "no") return "No";
+      if (!passportEvidence(map)) return "";
+      // A known non-UK issuing country vetoes Yes; an unknown place (blank, a
+      // city the resolver does not know, or Campora which carries no place field)
+      // cannot settle it either way and stays with the nationality+evidence answer.
+      var place = resolveCountry(map.passportPlaceOfIssue, false);
+      if (place && place !== "United Kingdom") return "";
+      return country === "United Kingdom" ? "Yes" : "";
+    }
     return country ? (country === "United Kingdom" ? "Yes" : "No") : "";
+  },
+  holdsUkOrIrishPassport: function (map) {
+    var country = resolveCountry(map.nationality, true);
+    if (!country) return "";
+    var ukOrIrish = country === "United Kingdom" || country === "Ireland";
+    if (ACTIVE_PORTAL && ACTIVE_PORTAL.passportPillRequiresEvidence) {
+      if (crmYesNo(map.hasPassport) === "no") return "No";
+      if (!passportEvidence(map)) return "";
+      var place = resolveCountry(map.passportPlaceOfIssue, false);
+      if (place && place !== "United Kingdom" && place !== "Ireland") return "";
+      return ukOrIrish ? "Yes" : "";
+    }
+    return ukOrIrish ? "Yes" : "No";
+  },
+  everHeldUkVisa: function (map) {
+    if (resolveCountry(map.visaCountry, false) === "United Kingdom") return "Yes";
+    return crmYesNo(map.hasVisaHistory) === "no" ? "No" : "";
+  },
+  ukNational: function (map) {
+    var country = resolveCountry(map.nationality, true);
+    return country ? (country === "United Kingdom" ? "Yes" : "No") : "";
+  },
+  referenceFirstName: function (map) {
+    var parts = crmText(map.referenceName).split(/\s+/).filter(Boolean);
+    return parts.length > 1 ? parts[0] : "";
+  },
+  referenceLastName: function (map) {
+    var parts = crmText(map.referenceName).split(/\s+/).filter(Boolean);
+    return parts.length > 1 ? parts.slice(1).join(" ") : crmText(map.referenceName);
   },
   holdsEuPassport: function (map) {
     var country = resolveCountry(map.nationality, true);
@@ -3147,6 +4210,9 @@ var DERIVED_KEYS = {
   // The award or expected date follows the course end date, but only when the CRM has no passing year.
   qualificationAwardDate: function (map) { return crmText(map.graduationYear) ? "" : map.endDate; },
   qualificationCompleted: function (map) { return endedInPast(map.endDate, new Date()) ? "Yes" : ""; },
+  // A level-of-study list answer from the CRM degree text (portal categoryAnswers). Only
+  // portals mapping this key ever compute it, and an unsettled degree text answers "".
+  levelOfStudy: function (map) { return categoryAnswer("levelOfStudy", map); },
   // Category lists of a portal ("Select Qualification", "Select Subject", "Select Grade") answer from the
   // CRM education record. Only a list option that names the CRM value is chosen. Anything else is the
   // portal's own "Other", which reveals a free text box that the CRM value then fills.
@@ -3159,10 +4225,32 @@ var DERIVED_KEYS = {
   englishTestType: function (map) { return categoryAnswer("englishTestType", map); },
   ukVisaRefusal: function (map) {
     var flag = crmYesNo(map.hasVisaRefusal);
-    var details = [map.visaRefusalCountry, map.visaRefusalType, map.visaRefusalPurpose, map.visaRefusalDates,
-      map.visaRefusalStartDate, map.visaRefusalEndDate, map.refusalReason].some(crmText);
+    var refusalKeys = ["visaRefusalCountry", "visaRefusalType", "visaRefusalPurpose", "visaRefusalDates", "visaRefusalStartDate", "visaRefusalEndDate", "refusalReason"];
+    var details = refusalKeys.some(function (key) { return [key, key + "2", key + "3", key + "4", key + "5"].some(function (k) { return crmText(map[k]); }); });
     if (flag === "no") return details ? "" : "No";
     return resolveCountry(map.visaRefusalCountry, false) === "United Kingdom" ? "Yes" : "";
+  },
+  // A general "ever refused any visa" question (LSBU): Yes only, from the general flag
+  // or any refusal record. No is never written: the page default stays for staff to confirm.
+  anyVisaRefusal: function (map) {
+    var flag = crmYesNo(map.hasVisaRefusal);
+    if (flag === "no") return "";
+    var refusalKeys = ["visaRefusalCountry", "visaRefusalType", "visaRefusalPurpose", "visaRefusalDates", "visaRefusalStartDate", "visaRefusalEndDate", "refusalReason"];
+    var details = refusalKeys.some(function (key) { return [key, key + "2", key + "3", key + "4", key + "5"].some(function (k) { return crmText(map[k]); }); });
+    return flag === "yes" || details ? "Yes" : "";
+  },
+  // The revealed Other English details box takes the same CRM test record that answered Other.
+  // A portal may word its Other option longer ("Other English qualification/test", ARU):
+  // its declared category fallback counts as that Other answer, so the name box fills
+  // only under the same fallback the test-type answer itself selected. Portals whose
+  // fallback is "Other" (LSBU) or absent (Manchester, Bradford) behave exactly as before.
+  otherEnglishLanguageExperience: function (map) {
+    var answer = categoryAnswer("englishTestType", map);
+    if (!answer) return "";
+    if (answer === "Other") return crmText(map.englishTestName);
+    var spec = ACTIVE_PORTAL && ACTIVE_PORTAL.categoryAnswers && ACTIVE_PORTAL.categoryAnswers.englishTestType;
+    var fallback = spec ? crmText(spec.fallback) : "";
+    return fallback && answer === fallback && /^other\b/i.test(fallback) ? crmText(map.englishTestName) : "";
   },
 };
 
@@ -3172,19 +4260,65 @@ var DERIVED_KEYS = {
  */
 function withDerivedKeys(fieldMap) {
   var mapped = Object.keys(ACTIVE_PORTAL.selectorOverrides || {})
-    .concat((ACTIVE_PORTAL.splitDates || []).map(function (spec) { return spec.key; }));
+    .concat((ACTIVE_PORTAL.splitDates || []).map(function (spec) { return spec.key; }))
+    .concat((ACTIVE_PORTAL.customDropdowns || []).map(function (spec) { return spec.key; }));
+  // Keys a modal kind scope maps count as mapped too, so address peeling and derived
+  // answers see the kind-specific keys (permanent versus present) the modal can take.
+  (ACTIVE_PORTAL.modalKindScopes || []).forEach(function (scope) {
+    Object.keys(scope.kinds || {}).forEach(function (kind) {
+      Object.keys(scope.kinds[kind] || {}).forEach(function (key) {
+        if (mapped.indexOf(key) < 0) mapped.push(key);
+      });
+    });
+  });
+  // Label-matched portals (UUID controls, no selectorOverrides to key on) opt in
+  // per derived key (e.g. UCB houseNumber/streetName split from the address line).
+  (ACTIVE_PORTAL.labelDerivedKeys || []).forEach(function (key) {
+    if (mapped.indexOf(key) < 0) mapped.push(key);
+  });
   var derived = {};
   // Address text may hold the country; residence answers read it, the same-address answers do not.
   var parsed = Object.assign({}, fieldMap, normalizeAddressText(fieldMap, mapped, true));
+  // A portal may exclude named derivations (`derivedKeyExclusions`, opt-in per portal):
+  // the excluded key then fills only from an explicit CRM value, never from a derivation
+  // the approved rules do not sanction for that portal. Undeclared portals are unchanged.
+  var derivedExclusions = (ACTIVE_PORTAL && ACTIVE_PORTAL.derivedKeyExclusions) || [];
   Object.keys(DERIVED_KEYS).forEach(function (key) {
+    if (derivedExclusions.indexOf(key) >= 0) return;
     if (mapped.indexOf(key) === -1 || String(fieldMap[key] || "").trim()) return;
     var value = String(DERIVED_KEYS[key](fieldMap, parsed) || "").trim();
     if (value) derived[key] = value;
+  });
+  // Suffixed record copies (institutionName2, degree2, ...) derive the same way:
+  // build a per-record view (only keys carrying that record's suffix, stripped to
+  // base names - never plain record-1 values) and derive mapped suffixed keys
+  // from it, so block-2+ controls take their own record's derived answers.
+  var recordSuffixes = new Set();
+  Object.keys(fieldMap).forEach(function (k) {
+    var m = k.match(/^(.*?)([2-9])$/);
+    if (m) recordSuffixes.add(m[2]);
+  });
+  recordSuffixes.forEach(function (suffix) {
+    var view = {};
+    Object.keys(fieldMap).forEach(function (k) {
+      if (k.length > suffix.length && k.slice(-1) === suffix) view[k.slice(0, -1)] = fieldMap[k];
+    });
+    var parsedView = Object.assign({}, view, normalizeAddressText(view, mapped, true));
+    Object.keys(DERIVED_KEYS).forEach(function (key) {
+      if (derivedExclusions.indexOf(key) >= 0) return;
+      var suffixedKey = key + suffix;
+      if (mapped.indexOf(suffixedKey) === -1 || String(fieldMap[suffixedKey] || "").trim()) return;
+      var value = String(DERIVED_KEYS[key](view, parsedView) || "").trim();
+      if (value) derived[suffixedKey] = value;
+    });
   });
   var normalized = normalizeAddressText(fieldMap, mapped);
   var withParts = Object.assign({}, fieldMap, normalized);
   var fallback = presentFromPermanent(withParts, mapped);
   Object.assign(derived, normalized, fallback, splitAddressLines(Object.assign({}, withParts, fallback), mapped));
+  // A valid-passport answer is checked against the CRM expiry even when the CRM sent the
+  // flag directly: a past or unknown expiry turns a Yes into a manual control.
+  if (mapped.indexOf("hasPassport") >= 0) derived.hasPassport = validPassportAnswer(fieldMap);
   return Object.keys(derived).length ? Object.assign({}, fieldMap, derived) : fieldMap;
 }
 
@@ -3326,8 +4460,15 @@ function peelAddress(text, known, want) {
     var last = parts[parts.length - 1];
     var hit = null;
     var kind = "";
-    if (want.country && !found.country && (hit = countrySuffix(last, known.country))) kind = "country";
-    else if (want.postcode && !found.postcode && (hit = postcodeSuffix(last, known.postcode, Boolean(found.country || known.country)) || postcodePrefix(last, known.postcode, Boolean(found.country || known.country)))) kind = "postcode";
+    if (want.country && !found.country && (hit = countrySuffix(last, known.country))) {
+      // On a strict-country portal with no structured CRM country, a region name is not a
+      // country: "Atlanta, Georgia" must not yield the country Georgia from the state name.
+      var regionNameCountry = ACTIVE_PORTAL && ACTIVE_PORTAL.strictCountryOptions && !known.country &&
+        REGION_NAMES.indexOf(plainWords(hit.value)) >= 0;
+      if (regionNameCountry) hit = null;
+      else kind = "country";
+    }
+    if (!kind && want.postcode && !found.postcode && (hit = postcodeSuffix(last, known.postcode, Boolean(found.country || known.country)) || postcodePrefix(last, known.postcode, Boolean(found.country || known.country)))) kind = "postcode";
     peeled = Boolean(kind);
     if (!peeled) break;
     found[kind] = hit.value;
@@ -3388,8 +4529,8 @@ function normalizeAddressText(fieldMap, mapped, everything) {
 // postcode goes to the postcode key when the portal maps it and the CRM sent none, never into a
 // line. A portal that maps no extra line keeps the whole line, and so does a street line with no comma.
 var ADDRESS_LINE_KEYS = {
-  location: { lines: ["addressLine2", "addressLine3"], postcode: "postcode" },
-  permanentAddress: { lines: ["permanentAddressLine2", "permanentAddressLine3"], postcode: "permanentPostcode" },
+  location: { lines: ["addressLine2", "addressLine3", "addressLine4"], postcode: "postcode" },
+  permanentAddress: { lines: ["permanentAddressLine2", "permanentAddressLine3", "permanentAddressLine4"], postcode: "permanentPostcode" },
 };
 var UK_POSTCODE = /^[A-Z]{1,2}\d[A-Z\d]?\s*\d[A-Z]{2}$/i;
 
@@ -3416,6 +4557,876 @@ function splitAddressLines(fieldMap, mapped) {
 }
 
 /**
+ * Fill custom dropdown widgets the portal declares in `customDropdowns`
+ * ([{key, hidden, whenChecked?}]): a hidden input carries the value behind a clickable widget
+ * whose items appear in a menu. Only the declared widget opens, only its enabled option
+ * nodes are considered, and every click goes through the safeClick guard. The fill counts
+ * only on a trusted binding: the hidden value changed to the chosen item's data-value, or,
+ * for a code-only item with no data-value, the strict picker chose the item, the hidden
+ * code changed, and the widget display shows that exact item non-empty. Anything else
+ * restores the hidden value and leaves the control for staff. Portals without specs skip.
+ */
+async function fillCustomDropdowns(fieldMap, filled, blockedRecordKeys) {
+  var specs = (ACTIVE_PORTAL && ACTIVE_PORTAL.customDropdowns) || [];
+  for (var s = 0; s < specs.length; s++) {
+    var spec = specs[s];
+    var crmKey = spec.key;
+    if (blockedRecordKeys && blockedRecordKeys.has(crmKey)) continue;
+    var value = String(fieldMap[crmKey] || "").trim();
+    if (!value) continue;
+    var mappedOptions = portalValueMap(crmKey, value);
+    if (mappedOptions && !mappedOptions.length) continue;
+    var hidden = null;
+    try { hidden = document.querySelector(spec.hidden); } catch (error) { /* invalid selector */ }
+    if (!hidden || hidden.disabled) continue;
+    // A spec may name a radio that must be checked first (Bristol passport fields fill
+    // only in the Passport radio state): without it the widget stays manual.
+    if (spec.whenChecked) {
+      var gateOn = false;
+      try { gateOn = Boolean(document.querySelector(spec.whenChecked)); } catch (error) { /* invalid selector */ }
+      if (!gateOn) continue;
+    }
+    var before = hidden.value || "";
+    if (String(before).trim()) continue;
+    var widget = null;
+    try {
+      widget = hidden.closest(".ui.dropdown, .dropdown, [class*='dropdown']");
+    } catch (error) { /* ignore */ }
+    if (!widget || typeof widget.click !== "function") continue;
+    // A widget in a hidden panel (all panels in one DOM) is not staff's current step.
+    var widgetRect = widget.getBoundingClientRect();
+    if (!widgetRect.width || !widgetRect.height) continue;
+    if (portalBlocks(widget)) continue;
+
+    var candidates = expandComboboxCandidates(crmKey, value);
+    if (!mappedOptions && candidates.indexOf(value) === -1) candidates.unshift(value);
+    var countryList = isCountryKey(crmKey);
+    // Country of birth and citizenship may carry a demonym (derived from nationality).
+    var wantedCountry = countryList ? resolveCountry(value, crmKey === "nationality" || crmKey === "countryOfBirth" || crmKey === "citizenshipCountry") : "";
+    if (countryList) countryAliases(value).forEach(function (alias) { if (candidates.indexOf(alias) === -1) candidates.push(alias); });
+
+    var isNothing = function (el) {
+      var t = (el.textContent || "").replace(/\s+/g, " ").trim();
+      if (!t || /nothing to select/i.test(t)) return true;
+      if (el.classList && el.classList.contains("disabled")) return true;
+      if (el.getAttribute && el.getAttribute("aria-disabled") === "true") return true;
+      var rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+      if (!rect || !rect.width || !rect.height) return true;
+      try {
+        var style = window.getComputedStyle(el);
+        if (style.display === "none" || style.visibility === "hidden") return true;
+      } catch (error) { /* ignore */ }
+      return false;
+    };
+    var readItems = function () {
+      return Array.prototype.slice.call(widget.querySelectorAll(".menu .item, [role='option']"))
+        .filter(function (el) { return !isNothing(el); });
+    };
+
+    if (!safeClick(widget)) continue;
+    var items = [];
+    for (var attempt = 0; attempt < 10 && !items.length; attempt++) {
+      await waitMs(150 + attempt * 80);
+      items = readItems();
+    }
+    if (!items.length) {
+      safeClick(widget);
+      continue;
+    }
+
+    var picked = null;
+    var pickedByStrictPicker = false;
+    if (ACTIVE_PORTAL.strictCountryOptions && countryList) {
+      picked = pickStrictCountryOption(
+        items, value, candidates, crmKey, wantedCountry, mappedOptions,
+        isNothing,
+        function (el) { return (el.textContent || "").trim(); },
+        function (el) { return el.getAttribute("data-value") || ""; }
+      );
+      pickedByStrictPicker = Boolean(picked);
+    } else {
+      var bestScore = 0;
+      items.forEach(function (el) {
+        var text = (el.textContent || "").replace(/\s+/g, " ").trim();
+        var dv = el.getAttribute("data-value") || "";
+        candidates.forEach(function (cand) {
+          var sc = Math.max(
+            scoreComboboxOption(normalize(cand), text),
+            dv ? scoreComboboxOption(normalize(cand), dv) : 0
+          );
+          if (sc > bestScore) { bestScore = sc; picked = el; }
+        });
+      });
+      if (bestScore < 55) picked = null;
+    }
+    if (!picked) {
+      safeClick(widget);
+      continue;
+    }
+
+    var pickedText = (picked.textContent || "").replace(/\s+/g, " ").trim();
+    var pickedValue = picked.getAttribute("data-value") || "";
+    if (!safeClick(picked, "option")) {
+      safeClick(widget);
+      continue;
+    }
+    await waitMs(350);
+
+    var display = widget.querySelector(".text");
+    var displayText = display ? (display.textContent || "").replace(/\s+/g, " ").trim() : "";
+    var hiddenNow = String(hidden.value || "").trim();
+    var changedToNonEmpty = Boolean(hiddenNow) && normalize(hiddenNow) !== normalize(before);
+    // Trusted binding between the chosen option and the stored value. With a data-value
+    // the hidden input must hold exactly that value. Without one (the Bristol country
+    // lists store a code on the hidden input, live-verified), a changed code counts only
+    // when the strict country picker chose the item and the widget display now shows
+    // that picked item exactly, non-empty: the widget itself wrote the code for the item
+    // its display names. A missing, blank or merely fuzzy display never verifies a
+    // code-only item, and a fuzzy (non-strict) pick without a data-value never verifies.
+    var exactDisplay = Boolean(displayText && pickedText) && normalize(displayText) === normalize(pickedText);
+    var verified = false;
+    if (pickedValue) {
+      verified = changedToNonEmpty &&
+        normalize(hiddenNow) === normalize(pickedValue) &&
+        (!displayText || exactDisplay ||
+          scoreComboboxOption(normalize(pickedText), displayText) >= 55);
+    } else {
+      verified = changedToNonEmpty && pickedByStrictPicker && exactDisplay;
+    }
+    if (!verified) {
+      hidden.value = before;
+      try {
+        hidden.dispatchEvent(new Event("input", { bubbles: true }));
+        hidden.dispatchEvent(new Event("change", { bubbles: true }));
+      } catch (error) { /* ignore */ }
+      continue;
+    }
+    filled.push({
+      name: crmKey,
+      value: truncate(value, 30),
+      fieldName: hidden.name || hidden.id || "",
+      fieldLabel: spec.label || crmKey,
+      score: 1000,
+      matchReason: "Custom dropdown",
+    });
+  }
+}
+
+/**
+ * Date parts for record-block comparison, including a stored YYYY-MM or MM-YYYY box value,
+ * so a stored "2024-09" and a CRM "September 2024" count as the same date.
+ */
+function recordDateParts(raw) {
+  var parts = splitDateParts(raw);
+  if (parts) return parts;
+  var text = String(raw || "").trim();
+  var hit = text.match(/^(\d{4})-(\d{1,2})$/);
+  if (hit && Number(hit[2]) >= 1 && Number(hit[2]) <= 12) return { y: hit[1], m: hit[2].padStart(2, "0"), d: "" };
+  hit = text.match(/^(\d{1,2})-(\d{4})$/);
+  if (hit && Number(hit[1]) >= 1 && Number(hit[1]) <= 12) return { y: hit[2], m: hit[1].padStart(2, "0"), d: "" };
+  return null;
+}
+
+/**
+ * Address keys of a modal kind scope (`countryGate: {selector, countryKeys}`) whose
+ * country select already shows a country that disagrees with the copied address
+ * country for the active kind. No address part fills beside a preselected country
+ * from another address; staff change the country first, then the parts can fill.
+ * Scopes without a countryGate, a missing popup, no active kind and a placeholder
+ * country selection never block.
+ */
+function modalCountryBlockedKeys(fieldMap) {
+  var blocked = new Set();
+  var scopes = (ACTIVE_PORTAL && ACTIVE_PORTAL.modalKindScopes) || [];
+  scopes.forEach(function (scope) {
+    var gate = scope.countryGate;
+    if (!gate || !gate.selector || !gate.countryKeys) return;
+    var probe = null;
+    try { probe = document.querySelector(scope.contains); } catch (error) { /* invalid selector */ }
+    if (!probe) return;
+    var kindName = "";
+    if ((scope.kindRadios || []).length) {
+      var checkedKinds = [];
+      scope.kindRadios.forEach(function (radio) {
+        var radioEl = null;
+        try { radioEl = document.querySelector(radio.selector); } catch (error) { /* invalid selector */ }
+        if (radioEl && radioEl.checked && checkedKinds.indexOf(radio.kind) < 0) checkedKinds.push(radio.kind);
+      });
+      if (checkedKinds.length === 1) kindName = checkedKinds[0];
+    } else {
+      var kindText = plainWords(labelledValueText(scope.kindLabel || "", scope.kindControl || ""));
+      Object.keys(scope.kinds || {}).forEach(function (name) {
+        if (plainWords(name) === kindText) kindName = name;
+      });
+    }
+    if (!kindName || !Object.prototype.hasOwnProperty.call(scope.kinds || {}, kindName)) return;
+    var candidateKey = gate.countryKeys[kindName];
+    if (!candidateKey) return;
+    var countryEl = null;
+    try { countryEl = document.querySelector(gate.selector); } catch (error) { /* invalid selector */ }
+    if (!countryEl || countryEl.tagName !== "SELECT") return;
+    var current = countryEl.selectedIndex >= 0 ? countryEl.options[countryEl.selectedIndex] : null;
+    var shown = current ? String(current.textContent || current.value || "").trim() : "";
+    if (!shown || /^(select|choose|please)/i.test(shown)) return;
+    var candidate = crmText(fieldMap[candidateKey]);
+    var shownCountry = resolveCountry(shown, false) || resolveCountry(shown, true);
+    var candidateCountry = candidate ? (resolveCountry(candidate, false) || resolveCountry(candidate, true)) : "";
+    var agrees = Boolean(candidate) && (normalize(shown) === normalize(candidate) ||
+      (shownCountry && shownCountry === candidateCountry));
+    if (!agrees) {
+      Object.keys(scope.kinds[kindName] || {}).forEach(function (key) { blocked.add(key); });
+    }
+  });
+  return blocked;
+}
+
+/**
+ * Address keys of a declared `countryAgreementGates` entry
+ * ({countrySelector, countryKey, keys}) whose backing country select does not provably
+ * name the copied address country. The select is read directly from its selected
+ * option even when a widget hides it (a chosen.js backing select shows no answer to
+ * `existingControlText`, which keeps its hidden-is-empty default for other portals):
+ * a populated select naming a different country, a missing/unreadable select, a
+ * resting placeholder, or a copied record with no country to confirm against all
+ * block the gate's keys, so no address part can fill beside a staff-selected country
+ * the copied address does not belong to. Portals without the declaration are unaffected.
+ */
+function collectCountryAgreementBlockedKeys(fieldMap) {
+  var blocked = new Set();
+  var gates = (ACTIVE_PORTAL && ACTIVE_PORTAL.countryAgreementGates) || [];
+  gates.forEach(function (gate) {
+    var keys = gate.keys || [];
+    var blockGate = function () { keys.forEach(function (key) { blocked.add(key); }); };
+    var countryEl = null;
+    try { countryEl = document.querySelector(gate.countrySelector); } catch (error) { /* invalid selector */ }
+    if (!countryEl || countryEl.tagName !== "SELECT") { blockGate(); return; }
+    var current = countryEl.selectedIndex >= 0 ? countryEl.options[countryEl.selectedIndex] : null;
+    var shown = current ? String(current.textContent || current.value || "").trim() : "";
+    if (!shown || /^(select|choose|please)/i.test(shown)) { blockGate(); return; }
+    var candidate = crmText(fieldMap[gate.countryKey]);
+    if (!candidate) { blockGate(); return; }
+    var shownCountry = resolveCountry(shown, false) || resolveCountry(shown, true);
+    var candidateCountry = resolveCountry(candidate, false) || resolveCountry(candidate, true);
+    var agrees = normalize(shown) === normalize(candidate) ||
+      (shownCountry && shownCountry === candidateCountry);
+    if (!agrees) blockGate();
+  });
+  return blocked;
+}
+
+/**
+ * CRM keys of record blocks (`recordGroups` in the portal config) that already hold a value
+ * from a different record. A block holding any value the current CRM record does not match
+ * (or a value where the CRM record has none) is left whole, so a second Copy for another
+ * applicant can never mix two records into one block. A block whose existing values all match
+ * the CRM record may still take its empty fields.
+ */
+function collectBlockedRecordKeys(fieldMap) {
+  var blocked = new Set();
+  var groups = (ACTIVE_PORTAL && ACTIVE_PORTAL.recordGroups) || [];
+  groups.forEach(function (group) {
+    var selectors = group.selectors || {};
+    var keys = Object.keys(selectors);
+    var mixed = false;
+    var checkWhole = function (selector, candidate) {
+      // Every match counts: a selector naming several blocks (Trent's nine
+      // name=total boxes) must not let a populated later match hide behind a
+      // blank first one.
+      var els = [];
+      try { els = Array.prototype.slice.call(document.querySelectorAll(selector)); } catch (error) { /* invalid selector */ }
+      els.forEach(function (el) {
+        var existing = "";
+        if (el.tagName === "SELECT") {
+          if (el.selectedIndex > 0 && el.options[el.selectedIndex]) {
+            existing = String(el.options[el.selectedIndex].text || el.value || "");
+          }
+        } else {
+          existing = String(el.value || "");
+        }
+        if (!String(existing).trim()) return;
+        if (!candidate) { mixed = true; return; }
+        var a = recordDateParts(existing);
+        var b = recordDateParts(candidate);
+        if (a && b) {
+          // A year on one side and a month on the other is a conflict: the copied record
+          // cannot prove the month another record may have put there.
+          var sameDate = a.y === b.y && a.m === b.m && (!a.d || !b.d || a.d === b.d);
+          if (!sameDate) mixed = true;
+          return;
+        }
+        if (normalize(existing) !== normalize(candidate)) mixed = true;
+      });
+    };
+    // A date key may name its day, month and year controls as an object. Each populated
+    // part must equal the same part of the copied date; a populated part the copied
+    // date does not hold is a conflict, so no part of another record can join this one.
+    var partNumber = function (raw, part) {
+      var text = String(raw || "").trim();
+      if (!text || /^(select|choose|please|month|day|year|-+)$/i.test(text)) return "";
+      if (/^\d+$/.test(text)) return String(parseInt(text, 10));
+      if (part === "month") {
+        var word = text.toLowerCase().replace(/\.$/, "").split(/\s+/)[0];
+        var index = SPLIT_MONTHS.findIndex(function (name) {
+          return name === word || name.slice(0, 3) === word || (word === "sept" && name === "september");
+        });
+        return index >= 0 ? String(index + 1) : "";
+      }
+      return "";
+    };
+    var checkDateParts = function (partsSpec, candidate) {
+      var candParts = recordDateParts(candidate) || splitDateParts(candidate);
+      Object.keys(partsSpec).forEach(function (part) {
+        var partEls = [];
+        try { partEls = Array.prototype.slice.call(document.querySelectorAll(partsSpec[part])); } catch (error) { /* invalid selector */ }
+        partEls.forEach(function (el) {
+          var rawPart = "";
+          if (el.tagName === "SELECT") {
+            var current = el.options && el.selectedIndex >= 0 ? el.options[el.selectedIndex] : null;
+            rawPart = current ? String(current.value || current.textContent || "") : "";
+          } else {
+            rawPart = String(el.value || "");
+          }
+          var existingPart = partNumber(rawPart, part);
+          if (!existingPart) return;
+          var wanted = candParts && candParts[part.charAt(0)];
+          if (!wanted || Number(existingPart) !== Number(wanted)) mixed = true;
+        });
+      });
+    };
+    keys.forEach(function (key) {
+      var spec = selectors[key];
+      var candidate = String(fieldMap[key] || "").trim();
+      if (Array.isArray(spec)) {
+        spec.forEach(function (selector) { checkWhole(selector, candidate); });
+      } else if (spec && typeof spec === "object") {
+        checkDateParts(spec, candidate);
+      } else {
+        checkWhole(spec, candidate);
+      }
+    });
+    if (mixed) keys.forEach(function (key) { blocked.add(key); });
+  });
+  return blocked;
+}
+
+/**
+ * The value a control already holds for conflict checks. A hidden select shows no answer
+ * (for example the LSBU score list before its awarding body is chosen), so it counts as
+ * empty. A declared unanswered default resting on its first real option also counts as
+ * empty only when `provenUntouched` says the page rebuilt that control in this Autofill
+ * flow (the control's key is in the rebuilt list); without that proof the resting first
+ * option counts as a populated value, because the select alone cannot show whether
+ * staff chose it or the page defaulted to it.
+ */
+function existingControlText(el, provenUntouched) {
+  if (!el) return "";
+  if (el.tagName === "SELECT") {
+    if (!isShown(el)) return "";
+    var selectedNow = el.options[el.selectedIndex];
+    if (isUnansweredDefault(el)) {
+      var firstReal = -1;
+      for (var i = 0; i < el.options.length; i++) {
+        var opt = el.options[i];
+        if (opt.value && !/^(select|choose|please)/i.test((opt.textContent || "").trim())) { firstReal = i; break; }
+      }
+      if (firstReal >= 0 && el.selectedIndex === firstReal) {
+        return provenUntouched ? "" : String((selectedNow && (selectedNow.text || selectedNow.value)) || "").trim();
+      }
+      if (firstReal >= 0 && el.selectedIndex < firstReal) return "";
+    }
+    var selected = el.options[el.selectedIndex];
+    return selected ? String(selected.text || selected.value || "").trim() : "";
+  }
+  if (el.tagName === "INPUT" && (el.getAttribute("type") || "").toLowerCase() === "radio") {
+    var checked = null;
+    try {
+      checked = Array.prototype.slice.call(document.querySelectorAll('input[type="radio"][name="' + CSS.escape(el.name) + '"]'))
+        .filter(function (radio) { return radio.checked; })[0] || null;
+    } catch (error) { /* ignore */ }
+    return checked ? String(checked.value || "").trim() : "";
+  }
+  return String(el.value || "").trim();
+}
+
+/** True when an existing control value conflicts with the copied CRM value for the same key. */
+function controlValueConflicts(existing, candidate) {
+  var a = recordDateParts(existing);
+  var b = recordDateParts(candidate);
+  if (a && b) return !(a.y === b.y && a.m === b.m && (!a.d || !b.d || a.d === b.d));
+  var aText = String(existing).trim();
+  var bText = String(candidate).trim();
+  if (/^-?\d+(\.\d+)?$/.test(aText) && /^-?\d+(\.\d+)?$/.test(bText)) return Number(aText) !== Number(bText);
+  return normalize(aText) !== normalize(bText);
+}
+
+/**
+ * Keys blocked by a `conflictGates` declaration: when any control a gate names already
+ * holds a value that conflicts with the copied value for its key, every key in that
+ * gate stays manual, so a copied date, score or date type never joins a page value
+ * from a different test or qualification. The same block applies when a named control
+ * is populated but the copied record holds no value for that key to match it against
+ * (for example a score with no copied date beside another test's date on the page):
+ * the populated counterpart cannot be matched, so the pair stays manual. A key in
+ * `rebuiltKeys` proves its control was rebuilt in this Autofill flow, which is the
+ * only proof that a resting first score option is untouched.
+ */
+function collectConflictBlockedKeys(fieldMap, rebuiltKeys) {
+  rebuiltKeys = rebuiltKeys || [];
+  var blocked = new Set();
+  var gates = (ACTIVE_PORTAL && ACTIVE_PORTAL.conflictGates) || [];
+  gates.forEach(function (gate) {
+    var selectors = gate.selectors || {};
+    var conflict = false;
+    Object.keys(selectors).forEach(function (key) {
+      var el = null;
+      try { el = document.querySelector(selectors[key]); } catch (error) { /* invalid selector */ }
+      if (!el) return;
+      var existing = existingControlText(el, rebuiltKeys.indexOf(key) >= 0);
+      if (!existing) return;
+      var candidate = String(fieldMap[key] || "").trim();
+      if (!candidate || controlValueConflicts(existing, candidate)) conflict = true;
+    });
+    if (conflict) (gate.keys || []).forEach(function (key) { blocked.add(key); });
+  });
+  return blocked;
+}
+
+/**
+ * Portal gates that keep a key manual until the page shows it belongs to the copied
+ * record. `institutionGate` ({keys, label, valueControl?}): the gated keys fill only
+ * when the named control's own value (for example a modal "School Name" span, or
+ * Huddersfield's saved-school select) shows exactly the CRM institution name as a
+ * complete value; a gated split-date group is blocked the same way. `passportGateKeys`: passport number and expiry
+ * fill only when the valid-passport check passes and no passport value already on the
+ * page belongs to a different passport. `conflictGates` ({keys, selectors}): keys fill
+ * only when no control named in the gate already holds a value that conflicts with the
+ * copied one, and no populated counterpart lacks a copied value to match against.
+ * `testBodyGate` ({bodySelector, keys, otherNameSelector?}): the gated keys fill only
+ * when the awarding-body select shown on the page matches the copied test answer; a
+ * portal declaring `otherNameSelector` additionally requires the Other-name identity
+ * described at `testBodyGatePasses` when the copied exam resolves to Other.
+ */
+function institutionGatePasses(fieldMap) {
+  var inst = crmText(fieldMap.institutionName);
+  if (!inst) return false;
+  var gate = ACTIVE_PORTAL.institutionGate || {};
+  // Inside the modal: at least one gated control the portal maps for a gated key must
+  // be present in this document. The education details controls exist only in that
+  // modal frame, so a matching school-shaped value elsewhere cannot open the gate.
+  var overrides = ACTIVE_PORTAL.selectorOverrides || {};
+  var inModal = (gate.keys || []).some(function (key) {
+    var selectors = overrides[key] ? [].concat(overrides[key]) : [];
+    return selectors.some(function (selector) {
+      try { return Boolean(document.querySelector(selector)); } catch (error) { return false; }
+    });
+  });
+  if (!inModal) return false;
+  // The school named by the modal's own School Name control must equal the copied
+  // institution as a complete normalized value. A name that only contains the copied
+  // institution, a missing or blank verified control, or no readable School Name
+  // control leaves the modal manual.
+  var shown = labelledValueText(gate.label || "School Name", gate.valueControl || "");
+  if (!shown) return false;
+  return plainWords(shown) === plainWords(inst);
+}
+
+function testBodyGatePasses(fieldMap, crmKey, filledElements) {
+  var gate = ACTIVE_PORTAL.testBodyGate || {};
+  var expected = crmText(fieldMap.englishTestType);
+  if (!expected || !gate.bodySelector) return false;
+  var body = null;
+  try { body = document.querySelector(gate.bodySelector); } catch (error) { /* invalid selector */ }
+  if (!body || body.tagName !== "SELECT" || body.selectedIndex < 0) return false;
+  var opt = body.options[body.selectedIndex];
+  var shown = crmText(opt ? (opt.text || opt.value || "") : "");
+  if (!shown || /^(select|choose|please)/i.test(shown)) return false;
+  if (normalize(shown) !== normalize(expected)) return false;
+  // Opt-in exam identity beyond the option (`otherNameSelector`, ARU only): when the
+  // copied exam itself resolves to the portal's Other/fallback option, that option
+  // covers many different exams, so option equality alone cannot prove the details
+  // on the page belong to the copied exam. Detail writes then also require the
+  // Other-name box to be blank or to name the copied exam (normalised), and no
+  // Other detail (name, scores or date) fills beside pre-existing populated
+  // results while the name box is blank. Portals without the declaration keep the option-only
+  // check above exactly as before.
+  if (!gate.otherNameSelector) return true;
+  var spec = ACTIVE_PORTAL.categoryAnswers && ACTIVE_PORTAL.categoryAnswers.englishTestType;
+  var fallback = spec ? crmText(spec.fallback) : "";
+  if (!fallback || normalize(expected) !== normalize(fallback)) return true;
+  var copiedName = crmText(fieldMap.englishTestName) || crmText(fieldMap.otherEnglishLanguageExperience);
+  if (!copiedName) return false;
+  var nameEl = null;
+  try { nameEl = document.querySelector(gate.otherNameSelector); } catch (error) { /* invalid selector */ }
+  if (!nameEl || typeof nameEl.value !== "string") return false;
+  var existingName = crmText(nameEl.value);
+  if (existingName) return examNameKey(existingName) === examNameKey(copiedName);
+  // Blank Other-name box: the exam on the page is unidentified, so no detail of
+  // the copied Other sitting (name, scores or date) may land beside results
+  // already on the page - they may belong to a different sitting altogether.
+  var overrides = ACTIVE_PORTAL.selectorOverrides || {};
+  var detailSelectors = [];
+  (gate.keys || []).forEach(function (key) {
+    if (key === "otherEnglishLanguageExperience" || key === "testDate") return;
+    [].concat(overrides[key] || []).forEach(function (selector) { detailSelectors.push(selector); });
+  });
+  ((ACTIVE_PORTAL && ACTIVE_PORTAL.splitDates) || []).forEach(function (spec) {
+    if (spec.key !== "testDate") return;
+    ["day", "month", "year"].forEach(function (part) { if (spec[part]) detailSelectors.push(spec[part]); });
+  });
+  for (var s = 0; s < detailSelectors.length; s++) {
+    var scoreEl = null;
+    try { scoreEl = document.querySelector(detailSelectors[s]); } catch (error) { /* invalid selector */ }
+    if (!scoreEl || (filledElements && filledElements.has(scoreEl))) continue;
+    if (scoreEl.tagName === "SELECT") {
+      var current = scoreEl.options[scoreEl.selectedIndex];
+      var currentText = crmText(current ? (current.text || current.value || "") : "");
+      if (!String(scoreEl.value || "").trim() || /^(select|choose|please|month|day|year|-+)$/i.test(currentText)) continue;
+    } else if (!crmText(scoreEl.value)) continue;
+    return false;
+  }
+  return true;
+}
+
+/**
+ * The level option a copied course resolves for a broad CRM level value, or "".
+ * A portal declares `courseLevelGate: {key, courseKey, broadValues, rules}` with
+ * rules as [pattern, option] pairs tested against the copied course text. Exactly
+ * one distinct matching option resolves the level; no match, or matches naming
+ * different options, leaves the level manual for staff.
+ */
+function resolveCourseLevel(courseText, rules) {
+  if (!crmText(courseText)) return "";
+  var found = "";
+  for (var i = 0; i < (rules || []).length; i++) {
+    var pattern = null;
+    try { pattern = new RegExp(rules[i][0], "i"); } catch (error) { continue; }
+    if (!pattern.test(String(courseText))) continue;
+    if (found && found !== rules[i][1]) return "";
+    found = rules[i][1];
+  }
+  return found;
+}
+
+/**
+ * Per-control gates (`controlGates: [{selector, condition}]`, opt-in per portal): a
+ * gated control is skipped entirely while its condition does not hold for the copied
+ * record, so the same CRM key can fill the control the record actually belongs to (an
+ * obtained-qualifications grid only when the CRM end date is definitely past, a pending
+ * grid only at month precision when it is not, a previous-studies grid only when the
+ * structured previous-study destination is the United Kingdom). Ungated portals and
+ * unknown conditions never block a control.
+ */
+/**
+ * The one validated date parse behind the obtained and pending grid gates: a real
+ * calendar date at month precision or finer, or null. A bare year, a missing month
+ * and every invalid or unparseable date return null, so neither grid fills.
+ */
+function validatedGridDateParts(raw) {
+  // Belt and braces beside the anchored ISO parser: a malformed ISO prefix such
+  // as "2025-12-319" must never pass as 31 December.
+  var text = String(raw || "").trim();
+  if (/^\d{4}-\d{1,2}-\d{1,2}/.test(text) && !/^\d{4}-\d{1,2}-\d{1,2}([T ]\d{2}:\d{2}.*)?$/.test(text)) return null;
+  var parts = recordDateParts(raw);
+  if (!parts || !parts.y || !parts.m) return null;
+  var year = Number(parts.y);
+  var month = Number(parts.m);
+  var day = parts.d ? Number(parts.d) : null;
+  if (!(year >= 1900) || month < 1 || month > 12) return null;
+  if (day !== null && (day < 1 || day > new Date(year, month, 0).getDate())) return null;
+  return { y: year, m: month, d: day };
+}
+
+function gridDateInPast(parts, now) {
+  var end = periodEnd(parts.y, parts.m, parts.d);
+  return Boolean(end && end.getTime() <= now.getTime());
+}
+
+function checkedRadioMatches(req) {
+  if (!req || !req.selector) return true;
+  var els = [];
+  try { els = Array.prototype.slice.call(document.querySelectorAll(req.selector)); } catch (error) { return false; }
+  return els.some(function (el) { return Boolean(el.checked) && String(el.value || "") === String(req.value || ""); });
+}
+
+function controlGateBlocks(el, fieldMap) {
+  var gates = (ACTIVE_PORTAL && ACTIVE_PORTAL.controlGates) || [];
+  for (var i = 0; i < gates.length; i++) {
+    var gate = gates[i];
+    var matches = false;
+    try { matches = Boolean(el && el.matches && el.matches(gate.selector)); } catch (error) { /* invalid selector */ }
+    if (!matches) continue;
+    if (gate.requiresChecked && !checkedRadioMatches(gate.requiresChecked)) return true;
+    if (gate.condition === "obtainedQualification" || gate.condition === "pendingQualification") {
+      var gridParts = validatedGridDateParts(fieldMap[gate.dateKey || "endDate"]);
+      if (!gridParts) return true;
+      var inPast = gridDateInPast(gridParts, new Date());
+      if (gate.condition === "obtainedQualification" && !inPast) return true;
+      if (gate.condition === "pendingQualification" && inPast) return true;
+    } else if (gate.condition === "previousStudyInUk") {
+      if (resolveCountry(fieldMap[gate.dateKey || "previousStudyDestination"], false) !== "United Kingdom") return true;
+    } else if (gate.condition === "refusalTypeEligible") {
+      // Brunel's refusal question excludes visitor visas: the derived Yes may land
+      // only when the copied refusal record's type is known to be an eligible
+      // (non-visitor) type. Unknown/visitor-like types stay manual (a Campora
+      // record carrying no type stays manual here). An
+      // explicit no-refusal flag with no details is not blocked: the derived No lands.
+      var refusalType = crmText(fieldMap.visaRefusalType);
+      var refusalDetails = [fieldMap.visaRefusalCountry, fieldMap.visaRefusalType, fieldMap.visaRefusalPurpose, fieldMap.visaRefusalDates, fieldMap.visaRefusalStartDate, fieldMap.visaRefusalEndDate, fieldMap.refusalReason].some(crmText);
+      var explicitNoRefusal = crmYesNo(fieldMap.hasVisaRefusal) === "no" && !refusalDetails;
+      var eligibleType = /^\s*(student( visa| route)?|study visa|skilled worker( visa)?( route)?|tier [1245](\s*\((general|post-study( work)?|graduate entrepreneur|entrepreneur|student|child)\))?|settlement|indefinite leave( to remain)?|graduate( route| visa)?|family (visa|route)|spouse( visa)?|partner( visa| route)?)\s*$/i.test(refusalType);
+      if (!explicitNoRefusal && (!eligibleType || /visit|tourist|unclear|uncertain|unsure|unspecified|unconfirmed|not confirmed|unknown|not known|tbc|tba|pending/i.test(refusalType))) return true;
+    }
+  }
+  return false;
+}
+
+function declaredDateFormat(el) {
+  var formats = (ACTIVE_PORTAL && ACTIVE_PORTAL.textDateFormats) || [];
+  for (var i = 0; i < formats.length; i++) {
+    try { if (el && el.matches && el.matches(formats[i].selector)) return formats[i].format; } catch (error) { /* invalid selector */ }
+  }
+  return "";
+}
+
+function multiFillDateAgrees(existing, copied, existingFormat) {
+  var badTime = function (raw) {
+    var m = String(raw || "").match(/[Tt ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?\s*(Z|[+-](\d{2}):?(\d{2}))?/);
+    return Boolean(m && (Number(m[1]) > 23 || Number(m[2]) > 59 || (m[3] && Number(m[3]) > 59) || (m[5] && (Number(m[6]) > 59 || Number(m[5]) * 60 + Number(m[6]) > 840))));
+  };
+  if (badTime(existing) || badTime(copied)) return false;
+  if (/approx|estimated|circa|around/i.test(String(existing || "")) || /approx|estimated|circa|around/i.test(String(copied || ""))) return false;
+  var parseAny = function (raw) {
+    var text = String(raw || "").trim();
+    var iso = recordDateParts(text);
+    if (iso && iso.y && iso.m) return { y: Number(iso.y), m: Number(iso.m), d: iso.d ? Number(iso.d) : null };
+    var slash = text.match(/^(\d{1,2})\/(\d{1,2})\/(\d{2,4})$/);
+    if (!slash) return null;
+    var year = Number(slash[3]);
+    if (slash[3].length === 2) year += year >= 70 ? 1900 : 2000;
+    var month = Number(slash[1]);
+    var day = Number(slash[2]);
+    if (month < 1 || month > 12 || day < 1 || day > new Date(year, month, 0).getDate()) return null;
+    return { y: year, m: month, d: day };
+  };
+  // The control's own declared portal format wins for the existing value (Windsor
+  // displays MM/DD/YYYY: 05/06/2024 is May 6 there, never June 5); the copied
+  // CRM value is ISO and parses through the CRM rules above.
+  var parseDeclared = function (raw) {
+    if (!existingFormat) return null;
+    var tokens = String(existingFormat).split(/[^A-Za-z]+/).filter(Boolean);
+    var match = String(raw || "").trim().match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{2,4})$/);
+    if (tokens.length !== 3 || !match) return null;
+    var values = [match[1], match[2], match[3]];
+    var out = { y: null, m: null, d: null };
+    for (var i = 0; i < 3; i++) {
+      var token = tokens[i].charAt(0).toLowerCase();
+      if (!/^\d+$/.test(values[i])) return null;
+      var num = Number(values[i]);
+      if (token === "y") out.y = values[i].length === 2 ? num + (num >= 70 ? 1900 : 2000) : num;
+      else if (token === "m") out.m = num;
+      else if (token === "d") out.d = num;
+      else return null;
+    }
+    if (!out.y || out.m < 1 || out.m > 12 || out.y < 1900 || (out.d !== null && (out.d < 1 || out.d > new Date(out.y, out.m, 0).getDate()))) return null;
+    return out;
+  };
+  var a = parseDeclared(existing);
+  // A portal-shaped but impossible date under the declared format (13/06/2024 at
+  // Windsor) is a conflict, never a licence to reinterpret it day-first. Any
+  // other unparseable non-empty existing value under a declared format also
+  // conflicts; only an ISO-shaped existing value may use the CRM parser.
+  if (!a && existingFormat && String(existing || "").trim()) {
+    if (/^\d{4}-\d{2}-\d{2}/.test(String(existing).trim())) a = parseAny(existing);
+    else return false;
+  }
+  if (!a) a = parseAny(existing);
+  var b = parseAny(copied);
+  if (!a || !b || a.y < 1900 || b.y < 1900) return false;
+  return Boolean(a.y === b.y && a.m === b.m && a.d && b.d && a.d === b.d);
+}
+
+async function waitForRebuiltControls(entries) {
+  // Entries may be CSS selectors or CRM keys (LSBU declares rebuiltBy by key):
+  // resolve keys through the active portal's overrides and split-date specs.
+  var selectorList = [];
+  var entryGroups = [];
+  var pushSelector = function (selector) { if (selector && selectorList.indexOf(selector) < 0) selectorList.push(selector); };
+  (entries || []).forEach(function (entry) {
+    if (!entry) return;
+    var group = [];
+    var pushGroup = function (selector) { if (selector && group.indexOf(selector) < 0) group.push(selector); };
+    if (/^[#.\[]/.test(entry) || /[\s>+~:\[]/.test(entry)) { pushSelector(entry); pushGroup(entry); entryGroups.push(group); return; }
+    var overrides = (ACTIVE_PORTAL && ACTIVE_PORTAL.selectorOverrides) || {};
+    [].concat(overrides[entry] || []).forEach(function (sel) { pushSelector(sel); pushGroup(sel); });
+    ((ACTIVE_PORTAL && ACTIVE_PORTAL.splitDates) || []).forEach(function (spec) {
+      if (spec.key !== entry) return;
+      ["day", "month", "year"].forEach(function (part) { pushSelector(spec[part]); pushGroup(spec[part]); });
+    });
+    entryGroups.push(group);
+  });
+  if (!selectorList.length) { await waitMs(300); return false; }
+  // A rebuilt-by control (the LSBU English score list) repopulates by AJAX after
+  // a revealing answer: poll each visible list's option count until it settles
+  // instead of rescanning once at a fixed delay, which can land mid-rebuild on an
+  // empty list (and then mistake the resting default for a staff-chosen value).
+  // A placeholder-only list (one option) never counts as settled. Capped so a
+  // control that never repopulates cannot stall the fill.
+  var deadline = Date.now() + 5000;
+  var initialSignatures = null;
+  var initialSelected = {};
+  var initialSelectedValue = {};
+  var initialFirstReal = {};
+  var initialVisible = {};
+  var initialHasEmpty = {};
+  var baselineElements = {};
+  var elementIds = new WeakMap();
+  var nextElementId = 1;
+  var elementKey = function (selector, node) {
+    if (!node) return selector + "#0";
+    if (!elementIds.has(node)) elementIds.set(node, nextElementId++);
+    return selector + "#" + elementIds.get(node);
+  };
+  var elemState = {};
+  var baselineVisible = {};
+  var pollStart = 0;
+  var lastSignatures = {};
+  var stablePolls = {};
+  var sawTransition = {};
+  var sawEmpty = {};
+  var countFor = function (selector) {
+    var total = 0;
+    var visible = false;
+    var visibleCount = 0;
+    var emptyCount = 0;
+    var selectedIndex = -1;
+    var selectedValue = "";
+    var firstRealIndex = -1;
+    var hash = 5381;
+    var elements = [];
+    var els = [];
+    try { els = Array.prototype.slice.call(document.querySelectorAll(selector)); } catch (error) { /* invalid selector */ }
+    els.forEach(function (el) {
+      if (!isShown(el)) return;
+      if (el.tagName !== "SELECT") {
+        visible = true;
+        elements.push({ node: el, isSelect: false, disabled: false, total: 2, signature: "text:" + String(el.value || ""), selectedIndex: -1, selectedValue: "", firstRealIndex: -1 });
+        return;
+      }
+      if (!visible) {
+        selectedIndex = el.selectedIndex;
+        selectedValue = String(el.value || "");
+      }
+      visible = true;
+      visibleCount++;
+      if (el.options.length === 0) emptyCount++;
+      total += el.options.length;
+      var elHash = 5381;
+      var elFirstReal = -1;
+      for (var oi = 0; oi < el.options.length; oi++) {
+        var fo = el.options[oi];
+        if (elFirstReal < 0 && fo.value && !/^(select|choose|please)/i.test(String(fo.textContent || "").trim())) elFirstReal = oi;
+        var piece = String(fo.textContent || "") + "=" + String(fo.value || "") + "|";
+        for (var ci = 0; ci < piece.length; ci++) { hash = ((hash * 33) ^ piece.charCodeAt(ci)) >>> 0; elHash = ((elHash * 33) ^ piece.charCodeAt(ci)) >>> 0; }
+      }
+      if (firstRealIndex < 0) firstRealIndex = elFirstReal;
+      var placeholderOnly = el.options.length === 1 && (!el.options[0].value || /^(select|choose|please|month|day|year|-+)$/i.test(String(el.options[0].textContent || "").trim()));
+      elements.push({ node: el, isSelect: true, disabled: Boolean(el.disabled), total: el.options.length, placeholderOnly: placeholderOnly, signature: String(elHash) + ":" + el.options.length, selectedIndex: el.selectedIndex, selectedValue: String(el.value || ""), firstRealIndex: elFirstReal });
+    });
+    return { total: total, visible: visible, hasEmpty: visibleCount > 0 && emptyCount === visibleCount, signature: String(hash) + ":" + total, selectedIndex: selectedIndex, selectedValue: selectedValue, firstRealIndex: firstRealIndex, elements: elements };
+  };
+  // Baseline before any wait: a rebuild (or staff selection) in the first 250ms
+  // still counts as a transition/touch from here, not as the resting state.
+  initialSignatures = {};
+  pollStart = Date.now();
+  selectorList.forEach(function (selector) {
+    var initial = countFor(selector);
+    initialSignatures[selector] = initial.signature;
+    initialSelected[selector] = initial.selectedIndex;
+    initialSelectedValue[selector] = initial.selectedValue;
+    initialFirstReal[selector] = initial.firstRealIndex;
+    initialVisible[selector] = initial.visible;
+    initialHasEmpty[selector] = initial.hasEmpty;
+    if (initial.hasEmpty) sawEmpty[selector] = true;
+    baselineVisible[selector] = initial.visible;
+    initial.elements.forEach(function (el, idx) {
+      var key = elementKey(selector, el.node);
+      baselineElements[key] = el;
+      elemState[key] = { lastSignature: "", stable: 0, sawEmpty: el.total === 0 };
+    });
+  });
+  while (Date.now() < deadline) {
+    await waitMs(250);
+    var anyPresent = false;
+    var staffTouched = false;
+    var countedList = selectorList.map(function (selector) { return countFor(selector); });
+    var selectorSettled = {};
+    selectorList.forEach(function (selector, selectorIndex) {
+      var counted = countedList[selectorIndex];
+      if (!counted.elements.length) {
+        selectorSettled[selector] = false;
+        return;
+      }
+      var selStable = true;
+      counted.elements.forEach(function (el, idx) {
+        var key = elementKey(selector, el.node);
+        if (!baselineElements[key]) {
+          baselineElements[key] = el;
+          elemState[key] = { lastSignature: "", stable: 0, sawEmpty: el.total === 0 };
+          selStable = false;
+          return;
+        }
+        var base = baselineElements[key];
+        var state = elemState[key];
+        // A selection beyond the resting first-real option appearing/changing during
+        // polling is a staff touch (or the rebuild resetting it): withhold rebuilt
+        // status so the follow-up respects it whole. Transitions from no selection
+        // (-1/placeholder) to the resting first-real option are the portal populating
+        // the list, not a touch; a staff pick of that same resting option during
+        // polling is indistinguishable from untouched and remains a documented residual.
+        if (el.isSelect && el.disabled) { selStable = false; return; }
+        if (el.isSelect && el.selectedIndex > el.firstRealIndex && el.selectedIndex !== base.selectedIndex) staffTouched = true;
+        if (el.isSelect && el.total === 0) { state.sawEmpty = true; state.lastSignature = ""; state.stable = 0; selStable = false; return; }
+        if (el.isSelect && el.total <= 1) { if (el.placeholderOnly) state.sawEmpty = true; state.lastSignature = ""; state.stable = 0; selStable = false; return; }
+        anyPresent = true;
+        if (state.lastSignature === el.signature) state.stable++;
+        else { state.lastSignature = el.signature; state.stable = 0; }
+        // Settling requires an observed empty phase for selects (the rebuild
+        // emptied the list); text alternates settle on signature stability alone.
+        // A synchronous rebuild finished before the baseline never settles.
+        var transitionOk = el.isSelect ? state.sawEmpty : true;
+        if (!transitionOk || state.stable < 1) selStable = false;
+      });
+      var baseCount = Object.keys(baselineElements).filter(function (k) { return k.indexOf(selector + "#") === 0; }).length;
+      if (counted.elements.length < baseCount) selStable = false;
+      selectorSettled[selector] = selStable;
+    });
+    // Settled means every rebuilt ENTRY settled via at least one of its selectors:
+    // a hidden score select blocks its own entry, while a settled text alternate
+    // carries its entry (Huddersfield grade branch switch).
+    var entriesSettled = entryGroups.every(function (group) {
+      return group.some(function (sel) { return selectorSettled[sel]; });
+    });
+    if (staffTouched) return false;
+    if (anyPresent && entriesSettled) {
+      // A selection already present at baseline and still selected (same value,
+      // any index) after settling is a preserved portal/staff answer, not an
+      // untouched default: withhold rebuilt status so it is respected. A
+      // baseline-empty element (synchronously cleared at dispatch) with any
+      // selection now present is likewise treated as preserved.
+      var preserved = selectorList.some(function (selector) {
+        var counted = countFor(selector);
+        return counted.elements.some(function (el, idx) {
+          var base = baselineElements[elementKey(selector, el.node)];
+          if (!base || !el.isSelect || !el.selectedValue) return false;
+          return base.total === 0 || el.selectedValue === base.selectedValue;
+        });
+      });
+      return !preserved;
+    }
+  }
+}
+
+/**
  * Match CRM keys to form fields using heuristic scoring, then fill them.
  * Precomputes field match meta once; tries next empty candidate if best is filled.
  *
@@ -3426,12 +5437,18 @@ function splitAddressLines(fieldMap, mapped) {
  * @returns {Promise<{filled:Array, skippedEmpty:Array, skippedExisting:Array, skippedSelect:Array, unmatched:string[]}>}
  */
 async function autofillPage(fieldMap, fields, followUp, rebuilt) {
+  refreshActivePortal();
   var depth = Number(followUp) || 0;
   rebuilt = rebuilt || [];
   if (!ACTIVE_PORTAL) return autofillGeneric(fieldMap, fields);
   // The follow-up pass reads the same CRM map, so same-address answers never see a split line.
   var crmMap = fieldMap;
   fieldMap = withDerivedKeys(fieldMap);
+  var blockedRecordKeys = collectBlockedRecordKeys(fieldMap);
+  var conflictBlockedKeys = collectConflictBlockedKeys(fieldMap, rebuilt);
+  var modalCountryBlocked = modalCountryBlockedKeys(fieldMap);
+  var countryAgreementBlocked = collectCountryAgreementBlockedKeys(fieldMap);
+  var passportConflict = passportPageConflicts(fieldMap);
 
   /** @type {Array<{name:string,value:string,fieldName:string,fieldLabel:string,score:number,matchReason:string}>} */
   var filled = [];
@@ -3455,14 +5472,136 @@ async function autofillPage(fieldMap, fields, followUp, rebuilt) {
   precomputeFieldMatchMeta(fields);
 
   var entries = Object.entries(fieldMap);
+  var deferredRebuiltKeys = new Set();
+  if (!depth && ACTIVE_PORTAL.rebuiltBy) {
+    Object.keys(ACTIVE_PORTAL.rebuiltBy).forEach(function (k) {
+      if (!crmText(fieldMap[k])) return;
+      // Already showing the copied value means no write will happen and no rebuild
+      // will trigger: do not defer its targets (they would stay pending every click).
+      var selectors = [].concat((ACTIVE_PORTAL.selectorOverrides || {})[k] || []);
+      var wantedLabels = [normalize(String(fieldMap[k]))];
+      try {
+        (portalValueMap(k, String(fieldMap[k])) || []).forEach(function (label) { wantedLabels.push(normalize(String(label))); });
+      } catch (error) { /* value-map lookup unavailable */ }
+      var alreadySet = selectors.some(function (sel) {
+        var els = [];
+        try { els = Array.prototype.slice.call(document.querySelectorAll(sel)); } catch (error) { return false; }
+        return els.some(function (el) {
+          if (el.tagName !== "SELECT" || !isShown(el)) return false;
+          var opt = el.options[el.selectedIndex];
+          var shown = opt ? normalize(opt.text || opt.value || "") : "";
+          return Boolean(shown) && wantedLabels.indexOf(shown) >= 0;
+        });
+      });
+      var targetsVisible = (ACTIVE_PORTAL.rebuiltBy[k] || []).every(function (target) {
+        var targetSelectors = [].concat((ACTIVE_PORTAL.selectorOverrides || {})[target] || []);
+        ((ACTIVE_PORTAL.splitDates) || []).forEach(function (spec) {
+          if (spec.key !== target) return;
+          ["day", "month", "year"].forEach(function (part) { if (spec[part]) targetSelectors.push(spec[part]); });
+        });
+        return targetSelectors.some(function (sel) {
+          var els = [];
+          try { els = Array.prototype.slice.call(document.querySelectorAll(sel)); } catch (error) { return false; }
+          return els.some(function (el) {
+            if (!isShown(el) || el.disabled) return false;
+            if (el.tagName !== "SELECT") return true;
+            if (el.options.length > 1) return true;
+            var only = el.options[0];
+            return Boolean(only && only.value && !/^(select|choose|please)/i.test(String(only.textContent || "").trim()));
+          });
+        });
+      });
+      var bodyIsFallback = false;
+      var fallbackOption = ACTIVE_PORTAL.categoryAnswers && ACTIVE_PORTAL.categoryAnswers[k] && ACTIVE_PORTAL.categoryAnswers[k].fallback;
+      if (fallbackOption) {
+        bodyIsFallback = selectors.some(function (sel) {
+          var els = [];
+          try { els = Array.prototype.slice.call(document.querySelectorAll(sel)); } catch (error) { return false; }
+          return els.some(function (el) {
+            if (el.tagName !== "SELECT" || !isShown(el)) return false;
+            var opt = el.options[el.selectedIndex];
+            return Boolean(opt) && normalize(opt.text || opt.value || "") === normalize(fallbackOption);
+          });
+        });
+      }
+      if (!alreadySet || (!targetsVisible && !bodyIsFallback)) (ACTIVE_PORTAL.rebuiltBy[k] || []).forEach(function (target) { deferredRebuiltKeys.add(target); });
+    });
+  }
   for (var e = 0; e < entries.length; e++) {
     var crmKey = entries[e][0];
     var value = entries[e][1];
+
+    // Follow-up after an unsettled rebuild: rebuilt-target keys stay manual this
+    // pass rather than filling against an option list whose readiness is unproven.
+    if (rebuilt.indexOf("__unsettled__") >= 0) {
+      var rebuiltTargets = Object.keys(ACTIVE_PORTAL.rebuiltBy || {}).reduce(function (acc, k) { return acc.concat(ACTIVE_PORTAL.rebuiltBy[k] || []); }, []);
+      if (rebuiltTargets.indexOf(crmKey) >= 0) {
+        skippedEmpty.push({ name: crmKey, reason: "Rebuilt list not settled" });
+        continue;
+      }
+    }
+    if (deferredRebuiltKeys.has(crmKey)) {
+      skippedEmpty.push({ name: crmKey, reason: "Rebuilt list pending" });
+      continue;
+    }
+    // Original pass: a revealing answer filled earlier in this same pass may have
+    // triggered an async rebuild of this key's list - filling it now would take a
+    // stale option the rebuild is about to replace. Defer to the settled follow-up.
+    if (!depth && filled.length && ACTIVE_PORTAL.rebuiltBy) {
+      var revealedNow = filled.some(function (row) { return (ACTIVE_PORTAL.revealingKeys || []).indexOf(row.name) >= 0; });
+      if (revealedNow) {
+        var rebuiltTargetsNow = Object.keys(ACTIVE_PORTAL.rebuiltBy).reduce(function (acc, k) { return acc.concat(ACTIVE_PORTAL.rebuiltBy[k] || []); }, []);
+        if (rebuiltTargetsNow.indexOf(crmKey) >= 0) {
+          skippedEmpty.push({ name: crmKey, reason: "Rebuilt list pending" });
+          continue;
+        }
+      }
+    }
 
     // Skip empty CRM values
     if (!value || (typeof value === "string" && !value.trim())) {
       skippedEmpty.push({ name: crmKey, reason: "Empty CRM value" });
       continue;
+    }
+
+    // A record block holding another record's values stays manual as a whole.
+    if (blockedRecordKeys.has(crmKey)) continue;
+
+    // An address popup whose preselected country disagrees with the copied address
+    // stays manual whole, so no address part lands beside another country's values.
+    if (modalCountryBlocked.has(crmKey)) continue;
+
+    // An address block whose backing country select does not name the copied address
+    // country (declared agreements only) stays manual whole for the same reason.
+    if (countryAgreementBlocked.has(crmKey)) continue;
+
+    // A copied value that conflicts with a value already on the page stays manual with
+    // every key in its conflict gate, so two different records never mix on one page.
+    if (conflictBlockedKeys.has(crmKey)) continue;
+
+    // Portal gates: education details fill only for the copied institution, an English
+    // test date or score fills only under the awarding body shown for that test, and
+    // passport number and expiry fill only when the valid-passport check passes.
+    var institutionGateKeys = (ACTIVE_PORTAL.institutionGate && ACTIVE_PORTAL.institutionGate.keys) || [];
+    if (institutionGateKeys.indexOf(crmKey) >= 0 && !institutionGatePasses(fieldMap)) continue;
+    var testBodyGateKeys = (ACTIVE_PORTAL.testBodyGate && ACTIVE_PORTAL.testBodyGate.keys) || [];
+    if (testBodyGateKeys.indexOf(crmKey) >= 0 && !testBodyGatePasses(fieldMap, crmKey, usedElements)) continue;
+    var passportGateKeys = ACTIVE_PORTAL.passportGateKeys || [];
+    if (passportGateKeys.indexOf(crmKey) >= 0) {
+      var passportSuffix = passportSuffixForKey(crmKey);
+      var passportView = passportRecordView(fieldMap, passportSuffix);
+      var passportRecConflict = passportSuffix ? passportPageConflicts(passportView, passportSuffix) : passportConflict;
+      if (validPassportAnswer(passportView) !== "Yes" || passportRecConflict) continue;
+    }
+
+    // A broad level value a portal cannot settle alone fills only when the copied
+    // course resolves it to one option; otherwise the level stays manual.
+    var courseLevelGate = ACTIVE_PORTAL.courseLevelGate;
+    if (courseLevelGate && crmKey === courseLevelGate.key &&
+      (courseLevelGate.broadValues || []).indexOf(normalize(value)) >= 0) {
+      var resolvedLevel = resolveCourseLevel(fieldMap[courseLevelGate.courseKey], courseLevelGate.rules);
+      if (!resolvedLevel) continue;
+      value = resolvedLevel;
     }
 
     // Score every unused field once; sort descending for fallthrough
@@ -3498,18 +5637,109 @@ async function autofillPage(fieldMap, fields, followUp, rebuilt) {
 
     var didFill = false;
     var notedExisting = false;
+    // A portal declaring multiFillKeys opts a key into filling every declared exact
+    // target together (ARU's paired permanent-country selects). Portals without the
+    // declaration keep the stop-after-first behaviour below.
+    var declaredMultiFill =
+      ((ACTIVE_PORTAL && ACTIVE_PORTAL.multiFillKeys) || []).indexOf(crmKey) >= 0;
     // Ulster Contact: one CRM phone value fills both Phone + Mobile (and both country codes)
     var multiFill =
       crmKey === "phone" ||
       crmKey === "phoneCountryCode" ||
       crmKey === "email" ||
       crmKey === "emergencyPhone" ||
-      crmKey === "emergencyPhoneCountryCode";
+      crmKey === "emergencyPhoneCountryCode" ||
+      declaredMultiFill;
+
+    // Declared multi-fill fills together only when no visible exact target already
+    // holds a different value: an existing value that agrees with the copied one
+    // may stay while the blank twin fills, but any visible exact target holding a
+    // different country leaves the whole key manual, so contradictory answers
+    // never stand side by side. Continuation below is restricted to the declared
+    // exact targets, never heuristic matches.
+    if (declaredMultiFill) {
+      var copiedCountry = resolveCountry(String(value), true);
+      var conflictField = null;
+      for (var cf = 0; cf < ranked.length && !conflictField; cf++) {
+        var candField = ranked[cf].field;
+        if (candField.overrideCrmKey !== crmKey) continue;
+        var candEl = candField.element;
+        if (!isShown(candEl)) continue;
+        var candValue = String(candEl.value || "").trim();
+        var candText = "";
+        if (candEl.tagName === "SELECT") {
+          if (rebuilt.indexOf(crmKey) >= 0) continue;
+          var candOpt = candEl.options[candEl.selectedIndex];
+          candText = crmText(candOpt ? (candOpt.text || candOpt.value || "") : "");
+          if (!candValue) continue;
+          if (candEl.selectedIndex === 0 && /^(select|choose|please)\b/i.test(candText)) continue;
+          if (isUnansweredDefault(candEl)) {
+            var firstRealOpt = -1;
+            for (var fo = 0; fo < candEl.options.length; fo++) {
+              if (candEl.options[fo].value && !/^(select|choose|please)/i.test(String(candEl.options[fo].textContent || "").trim())) { firstRealOpt = fo; break; }
+            }
+            if (candEl.selectedIndex === firstRealOpt) continue;
+          }
+        } else if (!candValue) continue;
+        var declaredFormat = declaredDateFormat(candEl);
+        var agrees = declaredFormat
+          ? (multiFillDateAgrees(candValue, String(value), declaredFormat) || (candText && multiFillDateAgrees(candText, String(value))))
+          : (normalize(candValue) === normalize(String(value)) ||
+            (candText && normalize(candText) === normalize(String(value))) ||
+            multiFillDateAgrees(candValue, String(value)) ||
+            (candText && multiFillDateAgrees(candText, String(value))));
+        agrees = agrees || Boolean(copiedCountry && resolveCountry(candText || candValue, true) === copiedCountry);
+        if (!agrees) conflictField = candField;
+      }
+      if (!conflictField) {
+        // Fillable ranking excludes locked controls: a visible locked exact target
+        // holding a different value must block the blank twin just the same.
+        var rankedEls = new Set(ranked.map(function (r) { return r.field.element; }));
+        var exactSelectors = [].concat((ACTIVE_PORTAL.selectorOverrides || {})[crmKey] || []);
+        for (var es = 0; es < exactSelectors.length && !conflictField; es++) {
+          var extraEls = [];
+          try { extraEls = Array.prototype.slice.call(document.querySelectorAll(exactSelectors[es])); } catch (error) { /* invalid selector */ }
+          for (var ei = 0; ei < extraEls.length && !conflictField; ei++) {
+            var extraEl = extraEls[ei];
+            if (rankedEls.has(extraEl) || !isShown(extraEl)) continue;
+            var extraValue = String(extraEl.value || "").trim();
+            var extraText = "";
+            if (extraEl.tagName === "SELECT") {
+              var extraOpt = extraEl.options[extraEl.selectedIndex];
+              extraText = crmText(extraOpt ? (extraOpt.text || extraOpt.value || "") : "");
+              if (!extraValue) continue;
+              if (extraEl.selectedIndex === 0 && /^(select|choose|please)\b/i.test(extraText)) continue;
+            } else if (!extraValue) continue;
+            var extraFormat = declaredDateFormat(extraEl);
+            var extraAgrees = extraFormat
+              ? (multiFillDateAgrees(extraValue, String(value), extraFormat) || (extraText && multiFillDateAgrees(extraText, String(value))))
+              : (normalize(extraValue) === normalize(String(value)) || (extraText && normalize(extraText) === normalize(String(value))) || multiFillDateAgrees(extraValue, String(value)) || (extraText && multiFillDateAgrees(extraText, String(value))));
+            extraAgrees = extraAgrees || Boolean(copiedCountry && resolveCountry(extraText || extraValue, true) === copiedCountry);
+            if (!extraAgrees) conflictField = { name: extraEl.name || "", id: extraEl.id || "", label: "", element: extraEl };
+          }
+        }
+      }
+      if (conflictField) {
+        skippedExisting.push({
+          name: crmKey,
+          fieldName: conflictField.name || conflictField.id || "",
+          fieldLabel: conflictField.label || "",
+          existingValue: truncate(String(conflictField.element.value || ""), 30),
+          reason: "Field already has a value",
+        });
+        continue;
+      }
+    }
 
     for (var r = 0; r < ranked.length; r++) {
       var cand = ranked[r];
       var bestField = cand.field;
       var bestScore = cand.score;
+      // Declared multi-fill continuation reaches only the declared exact targets.
+      if (declaredMultiFill && bestField.overrideCrmKey !== crmKey) continue;
+      // A gated control the copied record does not belong to is skipped whole, so the
+      // same key can reach the control it does belong to further down the ranking.
+      if (controlGateBlocks(bestField.element, fieldMap)) continue;
       var existingVal = bestField.element.value || "";
       var elType = (bestField.type || bestField.element.getAttribute("type") || "").toLowerCase();
       // Radios: treat as filled only when a choice in the group is checked
@@ -3518,8 +5748,55 @@ async function autofillPage(fieldMap, fields, followUp, rebuilt) {
       }
 
       // Skip non-empty; try next empty candidate (e.g. countryName → residence)
-      // A select the page just rebuilt holds the page's default, not an answer, so it counts as empty.
-      if (rebuilt.indexOf(crmKey) >= 0 && bestField.element.tagName === "SELECT") existingVal = "";
+      // A select the page just rebuilt normally rests on its page default, which
+      // counts as empty - but a selection staff made (or one preserved across the
+      // rebuild at a later index) is still an answer and wins. Only a placeholder,
+      // a declared unanswered default, or the first real resting option clears.
+      if (rebuilt.indexOf(crmKey) >= 0 && bestField.element.tagName === "SELECT") {
+        var rebuiltEl = bestField.element;
+        var rebuiltFirstReal = -1;
+        for (var rf = 0; rf < rebuiltEl.options.length; rf++) {
+          var ro = rebuiltEl.options[rf];
+          if (ro.value && !/^(select|choose|please)/i.test(String(ro.textContent || "").trim())) { rebuiltFirstReal = rf; break; }
+        }
+        var rebuiltOpt = rebuiltEl.options[rebuiltEl.selectedIndex];
+        var rebuiltOptText = rebuiltOpt ? String(rebuiltOpt.textContent || "").trim() : "";
+        var rebuiltPlaceholder = rebuiltEl.selectedIndex === 0 && (!rebuiltOptText || /^(select|choose|please|month|day|year|-+)$/i.test(rebuiltOptText));
+        if (!existingVal.trim() || rebuiltPlaceholder || (isUnansweredDefault(rebuiltEl) && rebuiltEl.selectedIndex === rebuiltFirstReal)) existingVal = "";
+      }
+      // A control the portal declares in unansweredDefaults shows a page default as if answered
+      // (a score list preselecting its first option, a radio group pre-checking No, a gender
+      // select resting on Male). That default counts as empty; any other selection staff made
+      // still counts as an existing answer and wins.
+      if (existingVal.trim() && elType === "radio" && bestField.element.name) {
+        var checkedRadio = null;
+        try {
+          checkedRadio = Array.prototype.slice.call(
+            document.querySelectorAll('input[type="radio"][name="' + CSS.escape(bestField.element.name) + '"]')
+          ).filter(function (r) { return r.checked; })[0] || null;
+        } catch (error) { /* ignore */ }
+        if (checkedRadio && isUnansweredDefault(checkedRadio)) existingVal = "";
+      }
+      if (existingVal.trim() && bestField.element.tagName === "SELECT" && isUnansweredDefault(bestField.element)) {
+        // The select itself matched above only when the declaration names the select; a first
+        // real option resting selected is its default, a later selection is an answer.
+        var firstReal = -1;
+        for (var oi2 = 0; oi2 < bestField.element.options.length; oi2++) {
+          var o2 = bestField.element.options[oi2];
+          if (o2.value && !/^(select|choose|please)/i.test((o2.textContent || "").trim())) { firstReal = oi2; break; }
+        }
+        if (bestField.element.selectedIndex === firstReal) existingVal = "";
+      }
+      // A portal declaring selectPlaceholderIsUnanswered has selects whose first option
+      // is a placeholder carrying a non-empty literal value (for example "Select..."):
+      // that resting placeholder is not an answer. Any later selection still wins.
+      if (existingVal.trim() && ACTIVE_PORTAL && ACTIVE_PORTAL.selectPlaceholderIsUnanswered &&
+        bestField.element.tagName === "SELECT" && bestField.element.selectedIndex === 0) {
+        var placeholderOpt = bestField.element.options[0];
+        if (placeholderOpt && /^(select|choose|please)\b/i.test(String(placeholderOpt.textContent || "").trim())) {
+          existingVal = "";
+        }
+      }
       if (existingVal.trim()) {
         // A portal override target or a field already holding this value means the key is done;
         // falling through would copy the value into a second field on repeat Autofill.
@@ -3654,7 +5931,27 @@ async function autofillPage(fieldMap, fields, followUp, rebuilt) {
     }
   }
 
-  fillSplitDates(fieldMap, filled);
+  await fillCustomDropdowns(fieldMap, filled, blockedRecordKeys);
+
+  var blockedSplitKeys = new Set();
+  blockedRecordKeys.forEach(function (key) { blockedSplitKeys.add(key); });
+  conflictBlockedKeys.forEach(function (key) { blockedSplitKeys.add(key); });
+  // An institution gate the copied institution does not pass blocks its split-date
+  // groups too (Batch B: a qualification award date beside another school's saved
+  // sub-form must never fill), exactly as it blocks the ordinary gated keys above.
+  var splitGateKeys = (ACTIVE_PORTAL.institutionGate && ACTIVE_PORTAL.institutionGate.keys) || [];
+  if (splitGateKeys.length && !institutionGatePasses(fieldMap)) {
+    splitGateKeys.forEach(function (key) { blockedSplitKeys.add(key); });
+  }
+  // Deferred/unsettled rebuilt targets stay manual this pass, split dates included:
+  // a test date must never land beside a score list that is still rebuilding.
+  deferredRebuiltKeys.forEach(function (key) { blockedSplitKeys.add(key); });
+  if (rebuilt.indexOf("__unsettled__") >= 0) {
+    Object.keys(ACTIVE_PORTAL.rebuiltBy || {}).forEach(function (k) {
+      (ACTIVE_PORTAL.rebuiltBy[k] || []).forEach(function (target) { blockedSplitKeys.add(target); });
+    });
+  }
+  fillSplitDates(fieldMap, filled, blockedSplitKeys);
 
   var result = {
     mapping: ACTIVE_PORTAL.name,
@@ -3673,10 +5970,15 @@ async function autofillPage(fieldMap, fields, followUp, rebuilt) {
   var reveals = ACTIVE_PORTAL.revealingKeys || [];
   if (depth < 3 && filled.some(function (row) { return reveals.indexOf(row.name) >= 0; })) {
     try {
-      await waitMs(300);
       var rebuiltNext = [];
       filled.forEach(function (row) { rebuiltNext = rebuiltNext.concat((ACTIVE_PORTAL.rebuiltBy || {})[row.name] || []); });
-      var next = await autofillPage(crmMap, scanFormFields({ mode: "fill" }), depth + 1, rebuiltNext);
+      // Only readiness-confirmed rebuilds may treat a populated select as empty in
+      // the follow-up; an unsettled list keeps its existing values respected.
+      var rebuiltSettled;
+      if (rebuiltNext.length) rebuiltSettled = await waitForRebuiltControls(rebuiltNext);
+      else if (rebuilt.indexOf("__unsettled__") >= 0) rebuiltSettled = false;
+      else { await waitMs(300); rebuiltSettled = true; }
+      var next = await autofillPage(crmMap, scanFormFields({ mode: "fill" }), depth + 1, rebuiltSettled ? rebuiltNext : ["__unsettled__"]);
       var wasFilled = function (row) { return filled.some(function (done) { return done.name === row.name; }); };
       next.filled = filled.concat(next.filled);
       next.skippedExisting = next.skippedExisting.filter(function (row) { return !wasFilled(row); });
@@ -3710,7 +6012,8 @@ function genericWords(text) {
  * Returns the label unchanged when stripping would leave nothing.
  */
 function genericQuestionCore(label) {
-  var text = String(label || "").replace(/\([^)]*\)/g, " ").replace(/\*/g, " ").replace(/[?:]+\s*$/, "").trim();
+  // "Forename (2)" keeps its number: it does not ask for the first forename again.
+  var text = String(label || "").replace(/\b((?:forename|first name|given name)s?)\s*\(\s*([2-9])\s*\)/gi, "$1 $2").replace(/\([^)]*\)/g, " ").replace(/\*/g, " ").replace(/[?:]+\s*$/, "").trim();
   var core = text
     .replace(/^\s*(?:what|which)(?:'s|\s+is|\s+are)?\s+(?:your|the)\s+/i, "")
     .replace(/^\s*(?:please\s+)?(?:enter|select|choose|provide|specify|state|give|confirm|tell us)\s+(?:your|the)\s+/i, "")
@@ -3887,7 +6190,7 @@ function genericSectionText(el) {
 }
 
 /** Form-level auth/recovery wording from aria-label, action, instructions and submit labels. */
-function genericFormContext(form) {
+function genericFormContext(form, skipNotes) {
   if (!form) return "";
   var bits = [
     form.getAttribute("aria-label"),
@@ -3895,7 +6198,7 @@ function genericFormContext(form) {
     form.id,
     form.getAttribute("action"),
   ];
-  var notes = form.querySelectorAll("p, [role='status'], .instructions, .help, .hint");
+  var notes = skipNotes ? [] : form.querySelectorAll("p, [role='status'], .instructions, .help, .hint");
   for (var i = 0; i < notes.length && i < 6; i++) bits.push(notes[i].textContent);
   var actions = form.querySelectorAll("button, input[type='submit'], input[type='button']");
   for (var j = 0; j < actions.length && j < 8; j++) {
@@ -3918,6 +6221,44 @@ function liveFieldMeta(el) {
 }
 
 /**
+ * A form that makes a new account: it shows both a first and a last name box, and either asks for
+ * the password twice or says it signs you up. A form whose action or buttons are for recovery or
+ * payment never counts. With two password boxes, help text ("Forgot your password?") is ignored.
+ */
+function isSignUpForm(form) {
+  if (!form) return false;
+  var metadata = genericFormOwnMetadata(form);
+  if (GENERIC_NOT_SIGN_UP.test(genericFormContext(form, true) + " " + metadata)) return false;
+  var asked = {};
+  var headings = "";
+  Array.from(form.querySelectorAll("input")).filter(isFillable).forEach(function (input) {
+    [genericLabelWords(getLabelForElement(input, true)), genericNameWords(input.name), genericNameWords(input.id)]
+      .forEach(function (words) {
+        var key = GENERIC_ALIAS_KEYS[words];
+        if (key !== "givenName" && key !== "familyName") return;
+        asked[key] = true;
+        headings = headings || genericWords(genericSectionText(input));
+      });
+  });
+  if (!asked.givenName || !asked.familyName) return false;
+  if (Array.from(form.querySelectorAll("input[type='password']")).filter(isFillable).length > 1) return true;
+  var wording = genericFormContext(form) + " " + metadata;
+  return !GENERIC_NOT_SIGN_UP.test(wording) && (wording + " " + headings).search(GENERIC_SIGN_UP_WORDS) >= 0;
+}
+
+/** A box that asks for a phone number, by its type or its label. It never takes an email address. */
+function isPhoneControl(el, label) {
+  if ((el.getAttribute("type") || "").toLowerCase() === "tel") return true;
+  var asked = genericWords(label);
+  return /\b(mobile|phone|telephone|contact number|contact no)\b/.test(asked) && !/\be ?mail\b/.test(asked);
+}
+
+/** Wording to test against the block lists. A sign-up form's own "Register" wording is dropped. */
+function genericGateText(text, signUp) {
+  return signUp ? text.replace(GENERIC_SIGN_UP_WORDS, " ") : text;
+}
+
+/**
  * The applicant CRM key a control asks for, or "" to leave it manual. The control's label,
  * name, id and autocomplete must agree on one supported key; a label naming anything else wins.
  */
@@ -3927,20 +6268,23 @@ function genericFieldKey(field) {
   var kind = genericControlKind(el);
   if (!kind) return "";
   var form = el.form || (el.closest && el.closest("form"));
-  if (form && form.querySelector("input[type='password']")) return "";
-  if (form && GENERIC_BLOCKED.form && GENERIC_BLOCKED.form.test(genericFormContext(form))) return "";
-  if (form && GENERIC_BLOCKED.section.test(genericFormOwnMetadata(form))) return "";
+  var signUp = isSignUpForm(form);
+  if (form && !signUp && form.querySelector("input[type='password']")) return "";
+  if (form && !signUp && GENERIC_BLOCKED.form && GENERIC_BLOCKED.form.test(genericFormContext(form))) return "";
+  if (form && GENERIC_BLOCKED.section.test(genericGateText(genericFormOwnMetadata(form), signUp))) return "";
   var autocomplete = genericAutocompleteKey(field.autocomplete || el.getAttribute("autocomplete") || "");
   if (autocomplete === null) return "";
   var label = field.label != null ? field.label : getLabelForElement(el, true);
   var own = genericWords([label, el.name, el.id, el.getAttribute("placeholder"), getAriaDescribedbyText(el), field.autocomplete || el.getAttribute("autocomplete")].join(" "));
-  if (GENERIC_BLOCKED.field.test(own) || GENERIC_BLOCKED.section.test(genericWords(genericSectionText(el)))) return "";
+  if (GENERIC_BLOCKED.field.test(genericGateText(own, signUp)) ||
+    GENERIC_BLOCKED.section.test(genericGateText(genericWords(genericSectionText(el)), signUp))) return "";
   var labelKey = label ? GENERIC_ALIAS_KEYS[genericLabelWords(label)] : "";
   if (labelKey === undefined) return "";
   var keys = [labelKey, GENERIC_ALIAS_KEYS[genericNameWords(el.name)], GENERIC_ALIAS_KEYS[genericNameWords(el.id)], autocomplete]
     .filter(Boolean);
   if (!keys.length || keys.some(function (key) { return key !== keys[0]; })) return "";
   if (GENERIC_FIELDS[keys[0]].controls.indexOf(kind) < 0) return "";
+  if (keys[0] === "email" && isPhoneControl(el, label)) return "";
   return genericAddressKey(el, keys[0], label);
 }
 
@@ -4291,6 +6635,10 @@ function genericDatePart(field) {
     var hit = words.match(/^(.*?)\s*\b(day|dd|month|mm|year|yyyy|yy)$/);
     if (hit && hit[1]) return { base: hit[1], part: /^(day|dd)$/.test(hit[2]) ? "d" : /^(month|mm)$/.test(hit[2]) ? "m" : "y" };
   }
+  // A bare "Month" label leaves the name to say which date it is, as in birthdate_m.
+  var bare = genericLabelWords(field.label || "").match(/^(day|month|year)$/);
+  var suffixed = bare && genericWords(el.name || el.id).match(/^(.+) ([dmy])$/);
+  if (suffixed && suffixed[2] === bare[1].charAt(0)) return { base: suffixed[1], part: suffixed[2] };
   var split = String(el.id || el.name || "").match(/^SPLITDATE_([DMY])_(.+)$/i);
   if (split) return { base: genericWords(split[2]), part: split[1].toLowerCase() };
   return null;
@@ -4329,6 +6677,9 @@ async function fillGenericSplitDates(fieldMap, report, matched, manualEls) {
       }
     }
     if (!key || guessForbidden(el, field.label || "")) return;
+    // A form that names someone else ("referee") keeps its dates, outside qualification and job records.
+    var form = el.form || (el.closest && el.closest("form"));
+    if (!record && form && GENERIC_BLOCKED.section.test(genericGateText(genericFormOwnMetadata(form), isSignUpForm(form)))) return;
     var id = key + "|" + record;
     if (!groups[id]) { groups[id] = { key: key }; order.push(id); }
     if (!groups[id][info.part]) groups[id][info.part] = field;
@@ -4375,19 +6726,23 @@ async function fillGenericSplitDates(fieldMap, report, matched, manualEls) {
 /** True when a guess may never write here: credentials, payment, declarations, auth forms. */
 function guessForbidden(el, label) {
   var form = el.form || (el.closest && el.closest("form"));
-  if (form && form.querySelector("input[type='password']")) return true;
-  if (form && GENERIC_BLOCKED.form && GENERIC_BLOCKED.form.test(genericFormContext(form))) return true;
+  var signUp = isSignUpForm(form);
+  if (form && !signUp && form.querySelector("input[type='password']")) return true;
+  if (form && !signUp && GENERIC_BLOCKED.form && GENERIC_BLOCKED.form.test(genericFormContext(form))) return true;
   var shown = genericWords([label, el.getAttribute("placeholder"), getAriaDescribedbyText(el)].join(" "));
   // Street lines after the first take only the split of their own address, never a guess.
   if (/\b(address|street|line)( line)? ?[2-9]\b/.test(shown)) return true;
+  // A second or third forename box never repeats the first name.
+  if (/\b(forename|first name|given name)s? [2-9]\b/.test(shown)) return true;
   var own = genericWords([shown, el.name, el.id].join(" "));
-  if (GENERIC_NEVER_GUESS.test(own) || GENERIC_OTHER_RECORD.test(shown)) return true;
+  if (GENERIC_NEVER_GUESS.test(genericGateText(own, signUp)) || GENERIC_OTHER_RECORD.test(shown)) return true;
   // Whatever sits under a declaration, consent, payment or sign-in heading stays the person's own to complete.
-  return /\b(sign in|log in|login|sign up|create an account|create account|register|registration|password|payment|billing|bank|card details|declaration|consent|signature|terms|privacy)\b/.test(genericWords(genericSectionText(el)));
+  return /\b(sign in|log in|login|sign up|create an account|create account|register|registration|password|payment|billing|bank|card details|declaration|consent|signature|terms|privacy)\b/.test(genericGateText(genericWords(genericSectionText(el)), signUp));
 }
 
 /** Whether a CRM key may answer this control, given the person it asks about. */
 function guessKeyAllowed(crmKey, el, label) {
+  if (/email/i.test(crmKey) && isPhoneControl(el, label)) return false;
   var text = genericWords([label, el.name, el.id, genericSectionText(el)].join(" "));
   var ownerless = true;
   for (var i = 0; i < GENERIC_THIRD_PARTY.length; i++) {
@@ -4788,6 +7143,7 @@ function pageRecordSections(sections) {
  * choose which saved address fills it. Portals with a Home and a Correspondence form never qualify.
  */
 function pageSingleAddress() {
+  refreshActivePortal();
   if (!ACTIVE_PORTAL || !ACTIVE_PORTAL.permanentAddressFillsMissingPresent) return false;
   var presentKeys = Object.keys(PRESENT_FROM_PERMANENT);
   return scanFormFields({ mode: "fill" }).some(function (field) {
@@ -4800,6 +7156,7 @@ function pageSingleAddress() {
  * A present key the permanent address lacks is removed, so it never keeps the other address's value.
  */
 function applyAddressChoice(fieldMap, choice) {
+  refreshActivePortal();
   if (choice !== "permanent" || !ACTIVE_PORTAL || !ACTIVE_PORTAL.permanentAddressFillsMissingPresent) return fieldMap;
   var out = Object.assign({}, fieldMap);
   Object.keys(PRESENT_FROM_PERMANENT).forEach(function (key) {
@@ -4809,8 +7166,27 @@ function applyAddressChoice(fieldMap, choice) {
   return out;
 }
 
+function pageSuffixedSections(sections) {
+  if (!ACTIVE_PORTAL) return [];
+  var suffixed = new Set();
+  Object.keys(ACTIVE_PORTAL.selectorOverrides || {}).forEach(function (k) { suffixed.add(k); });
+  (ACTIVE_PORTAL.splitDates || []).forEach(function (s) { suffixed.add(s.key); });
+  (ACTIVE_PORTAL.customDropdowns || []).forEach(function (s) { suffixed.add(s.key); });
+  (ACTIVE_PORTAL.modalKindScopes || []).forEach(function (scope) {
+    Object.keys(scope.kinds || {}).forEach(function (kind) {
+      Object.keys(scope.kinds[kind] || {}).forEach(function (k) { suffixed.add(k); });
+    });
+  });
+  return (sections || []).filter(function (section) {
+    return (section.keys || []).some(function (key) {
+      return [2, 3, 4, 5].some(function (n) { return suffixed.has(key + n); });
+    });
+  }).map(function (section) { return section.title; });
+}
+
 globalThis.SAMS_ENGINE = {
   pageRecordSections,
+  pageSuffixedSections,
   pageSingleAddress,
   applyAddressChoice,
   scanFormFields,

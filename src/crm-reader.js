@@ -68,12 +68,22 @@ if (!globalThis.__SAMS_CRM_READER_LOADED__) {
   }
 
   function setField(fields, key, rawValue) {
-    const value = String(rawValue || "").replace(/\s+/g, " ").trim().replace(/\s+\([A-Z]{3}\)$/, "");
+    const collapsed = String(rawValue || "").replace(/\s+/g, " ").trim();
+    const strippedCode = collapsed.match(/\s+\(([A-Z]{3})\)$/)?.[1];
+    // Uncertainty parentheticals (TBC/TBD/UNK/UNC) are meaning, not country codes:
+    // keep them attached so downstream gates can still veto on them.
+    const value = key === "visaRefusalType" ? collapsed : strippedCode && /^(TBC|TBD|TBA|UNK|UNC)$/.test(strippedCode) ? collapsed : collapsed.replace(/\s+\([A-Z]{3}\)$/, "");
     if (/^(choose one|select\b)/i.test(value)) return;
     // CRM empty states: N/A, a dash, or "No X Found." / "No X available."
     if (/^(n\/a|not applicable|-|\u2014)$/i.test(value)) return;
     if (/^no\s.+?\s(found|available)\.?$/i.test(value)) return;
-    if (key && value && !fields[key]) fields[key] = /date/i.test(key) && !/Dates$/.test(key) ? isoDate(value) || value : value;
+    if (key && value && !fields[key]) {
+      if (/date/i.test(key) && !/Dates$/.test(key)) {
+        const iso = isoDate(value);
+        const qualifier = /approx|estimated|circa|around|before|tentative/i.test(value) ? " (estimated)" : "";
+        fields[key] = iso ? iso + qualifier : value;
+      } else fields[key] = value;
+    }
   }
 
   // A section can hold several saved records (two schools, three jobs). The first record
@@ -577,6 +587,7 @@ if (!globalThis.__SAMS_CRM_READER_LOADED__) {
       country: "visaRefusalCountry",
       purpose: "visaRefusalPurpose",
       duration: "visaRefusalDates",
+      "refusal reason": "refusalReason",
     },
   };
 
@@ -595,8 +606,11 @@ if (!globalThis.__SAMS_CRM_READER_LOADED__) {
     const keys = RANGE_KEYS[sectionName];
     const range = String(text || "").match(DATE_RANGE);
     if (!keys || !range) return;
-    setField(fields, keys[0], range[1]);
-    setField(fields, keys[1], range[2]);
+    // A qualified range ("01 Sep 2020 - 15 Jun 2024 (estimated)") must not shed its
+    // uncertainty: carry the qualifier on both dates so downstream gates can veto.
+    const qualified = /approx|estimated|circa|around|before|tentative/i.test(String(text || "")) ? " (estimated)" : "";
+    setField(fields, keys[0], range[1] + qualified);
+    setField(fields, keys[1], range[2] + qualified);
   }
 
   function readTestScoreTable(table, fields) {
@@ -916,6 +930,12 @@ if (!globalThis.__SAMS_CRM_READER_LOADED__) {
     "visaType",
     "hasVisaRefusal",
     "visaRefusalCountry",
+    "visaRefusalType",
+    "visaRefusalPurpose",
+    "visaRefusalDates",
+    "visaRefusalStartDate",
+    "visaRefusalEndDate",
+    "refusalReason",
     "referenceName",
     "referenceEmail",
     "referencePhone",
@@ -927,6 +947,12 @@ if (!globalThis.__SAMS_CRM_READER_LOADED__) {
     "emergencyRelationship",
     "location",
     "permanentAddress",
+    "city",
+    "postcode",
+    "countryName",
+    "permanentCity",
+    "permanentPostcode",
+    "permanentCountry",
     "institutionName",
     "degree",
     "major",
@@ -1169,6 +1195,92 @@ if (!globalThis.__SAMS_CRM_READER_LOADED__) {
     if (refValue) setField(fields, "studentId", refValue);
   }
 
+  // The visible Campora summary shows Home/Present Address as free text only,
+  // but its read-only address edit fragment (the same same-origin GET pattern
+  // the documents reader uses for sub-content fragments) carries the split
+  // city, zip code and country for both kinds, prefilled. Reading that fragment
+  // is a GET only: its form posts to an ajax-form endpoint and is never
+  // submitted. The free-text textarea values in the fragment are not re-read
+  // here; the summary above already set location/permanentAddress, and
+  // setField's keep-the-first rule would leave them untouched either way.
+  const CAMPORA_ADDRESS_KEYS_BY_NAME = {
+    city: "city",
+    zip_code_present: "postcode",
+    nationality_present: "countryName",
+    permanentcity: "permanentCity",
+    zip_code_permanent: "permanentPostcode",
+    nationality_permanent: "permanentCountry",
+  };
+  const CAMPORA_ADDRESS_KEYS_BY_LABEL = {
+    "city (present)": "city",
+    "zip code (present)": "postcode",
+    "country (present)": "countryName",
+    "city (permanent)": "permanentCity",
+    "permanent city": "permanentCity",
+    "zip code (permanent)": "permanentPostcode",
+    "permanent zip code": "permanentPostcode",
+    "country (permanent)": "permanentCountry",
+    "permanent country": "permanentCountry",
+  };
+  // Every structured control the fragment was evidenced to carry. A fragment
+  // missing any of them is not the shape this reader trusts, so the whole
+  // structured pass is skipped and Copy keeps the free-text addresses.
+  const CAMPORA_ADDRESS_MARKER_NAMES = Object.keys(CAMPORA_ADDRESS_KEYS_BY_NAME);
+
+  async function readCamporaStructuredAddress(fields) {
+    const lead = String(document.querySelector('input[name="lead_id"]')?.value || "");
+    const apply = (location.pathname.match(/^\/applyuser\/show\/(\d{1,12})\/profile\/?$/) || [])[1] || "";
+    if (!/^\d{1,12}$/.test(lead) || !apply) return;
+    let controller = null;
+    let timer = null;
+    try {
+      if (typeof AbortController !== "undefined") {
+        controller = new AbortController();
+        timer = setTimeout(() => controller.abort(), 8000);
+      }
+      const response = await fetch(
+        `/applyuser/sub-content/apply_profile_address_info_edit?lead_id=${encodeURIComponent(lead)}&apply_id=${encodeURIComponent(apply)}`,
+        {
+          headers: { "X-Requested-With": "XMLHttpRequest", Accept: "text/html" },
+          credentials: "same-origin",
+          redirect: "error",
+          ...(controller ? { signal: controller.signal } : {}),
+        }
+      );
+      if (!response.ok) return;
+      const html = await response.text();
+      const fragment = new DOMParser().parseFromString(html, "text/html");
+      const controls = Array.from(fragment.querySelectorAll("input, select, textarea"));
+      const byName = new Map(controls.map((control) => [control.name || "", control]));
+      if (!CAMPORA_ADDRESS_MARKER_NAMES.every((name) => byName.has(name))) return;
+      controls.forEach((control) => {
+        if (control.type === "hidden" || control.type === "password") return;
+        let label = "";
+        if (control.id) {
+          const forLabel = fragment.querySelector(`label[for="${CSS.escape(control.id)}"]`);
+          if (forLabel) label = labelTextWithoutControl(forLabel, control);
+        }
+        if (!label && control.labels?.[0]) label = labelTextWithoutControl(control.labels[0], control);
+        if (!label) {
+          const groupLabel = control.closest(".form-group")?.querySelector("label");
+          if (groupLabel) label = labelTextWithoutControl(groupLabel, control);
+        }
+        const key = CAMPORA_ADDRESS_KEYS_BY_NAME[control.name]
+          || CAMPORA_ADDRESS_KEYS_BY_LABEL[normalizeLabel(label)];
+        if (!key) return;
+        const value = control.tagName === "SELECT"
+          ? controlValue(control) || control.options[control.selectedIndex]?.textContent || ""
+          : control.value;
+        setField(fields, key, value);
+      });
+    } catch {
+      // Any failure (network, redirect to sign-in, wrong fragment shape)
+      // degrades to the free-text summary addresses Copy already read.
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
   async function readCamporaProfile() {
     const root = document.getElementById("crm_profile_div");
     if (!root) throw new Error("Open the Campora Profile tab, then try Copy again.");
@@ -1207,6 +1319,7 @@ if (!globalThis.__SAMS_CRM_READER_LOADED__) {
       }
       reportProgress("contact and address");
       readCamporaSummary(root, fields);
+      await readCamporaStructuredAddress(fields);
       reportProgress("education and other sections");
       readCamporaSections(root, fields);
       reportProgress("application details");
@@ -1322,6 +1435,15 @@ if (!globalThis.__SAMS_CRM_READER_LOADED__) {
         const sameRecord = sameFamily && (!fields.testDate || !applicationFields.testDate || sameDate);
         if (fields.englishTestName && applicationFields.englishTestName && !sameRecord) {
           TEST_KEYS.forEach((key) => { delete applicationFields[key]; });
+        }
+        // Refusal details merge as a unit too: when Profile holds any refusal
+        // detail, Applications must not backfill country/type/purpose/dates into it -
+        // same-country views can still be different refusal records, and a
+        // borrowed type must never make a Profile record look eligible.
+        const REFUSAL_KEYS = ["visaRefusalCountry", "visaRefusalType", "visaRefusalPurpose", "visaRefusalDates", "visaRefusalStartDate", "visaRefusalEndDate", "refusalReason"];
+        const refusalKeysAll = REFUSAL_KEYS.concat(REFUSAL_KEYS.map((key) => [key + "2", key + "3", key + "4", key + "5"]).flat());
+        if (refusalKeysAll.some((key) => fields[key]) && refusalKeysAll.some((key) => applicationFields[key])) {
+          refusalKeysAll.forEach((key) => { delete applicationFields[key]; });
         }
         // Profile wins on shared keys; Applications only fills the gaps.
         for (const [key, value] of Object.entries(applicationFields)) {
