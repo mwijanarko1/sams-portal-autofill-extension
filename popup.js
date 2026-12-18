@@ -24,6 +24,9 @@ const recordSteppers = document.getElementById("recordSteppers");
 const recordShowAll = document.getElementById("recordShowAll");
 // Titles of the record sections the open page can fill, or null when the page cannot be read.
 let pageSectionTitles = null;
+// Titles of record sections this page fills simultaneously per record (suffixed
+// block mappings): the stepper must not re-aim those sections at one record.
+let pageSuffixedTitles = null;
 // True when the open page is a single address form, so staff can pick Present or Permanent.
 let pageSingleAddress = false;
 let showAllRecords = false;
@@ -58,6 +61,7 @@ const GROUP_HINTS = {
   visa_history: /\bvisas?\b/,
   visa_refusal: /\b(visas?|refusals?)\b/,
   passport: /\b(passports?|identity)\b/,
+  additional: /\b(additional|supporting|other documents?)\b/,
 };
 const TYPE_HINTS = { Transcript: /\btranscripts?\b/, Certificate: /\bcertificates?\b/ };
 const SITE_ACCESS_HINT = "If it is already open, allow SAMS Portal Autofill to access this website, then try again.";
@@ -72,6 +76,20 @@ const PORTAL_FILES = [
   "config/portals/greenwich.js",
   "config/portals/manchester.js",
   "config/portals/bangor.js",
+  "config/portals/cardiff-metropolitan.js",
+  "config/portals/lsbu.js",
+  "config/portals/windsor.js",
+  "config/portals/bristol.js",
+  "config/portals/chester.js",
+  "config/portals/trent.js",
+  "config/portals/university-college-birmingham.js",
+  "config/portals/bradford.js",
+  "config/portals/brunel.js",
+  "config/portals/aru.js",
+  "config/portals/keele.js",
+  "config/portals/bedfordshire.js",
+  "config/portals/huddersfield.js",
+  "config/portals/cardiff.js",
   "src/engine/engine.js",
   "src/portal-fill.js",
 ];
@@ -281,16 +299,35 @@ function chosenRecord(section) {
 
 // The CRM keys sent to the page. A later record is moved onto the plain keys that portals map,
 // and a key that record lacks is removed, so it never inherits another record's value.
+// One exception: an explicit plain hasPassport "No" is applicant-level (the Passport
+// details section in FIELD_SECTIONS carries hasPassport), so it is preserved through
+// the loop below. Without it, a later record lacking hasPassport2 would lose the No,
+// and that record's number and expiry would pass the engine's valid-passport gate.
 function fieldsForFill() {
   const map = { ...cache.fields };
+  const explicitNoPassport = (cache.fields && String(cache.fields.hasPassport || "").trim().toLowerCase() === "no")
+    ? cache.fields.hasPassport
+    : null;
   repeatingSections(map).forEach((section) => {
     const record = chosenRecord(section);
     if (record === 1) return;
+    // Simultaneous multi-block sections keep every record on its plain/suffixed
+    // keys: re-aiming the plain keys at one record would duplicate it into block 1.
+    if (pageSuffixedTitles && pageSuffixedTitles.has(section.title)) return;
     section.keys.forEach((key) => {
       const value = cache.fields[`${key}${record}`];
       if (value) map[key] = value; else delete map[key];
     });
   });
+  // Applicant-level has* flags (work experience, study gap, reference, visa history)
+  // are not per-record values: keep the plain flag when the chosen record lacks its
+  // own suffixed flag, so a gate keyed on it does not go blank on record 2+.
+  repeatingSections(map).forEach((section) => {
+    (section.keys || []).forEach((key) => {
+      if (/^has[A-Z]/.test(key) && cache.fields[key] && !map[key]) map[key] = cache.fields[key];
+    });
+  });
+  if (explicitNoPassport !== null) map.hasPassport = explicitNoPassport;
   return map;
 }
 
@@ -386,6 +423,7 @@ async function refreshPageSections(force = false) {
   const sections = cache ? repeatingSections(cache.fields) : [];
   if (!sections.length && !hasAddressPair()) {
     pageSectionTitles = null;
+    pageSuffixedTitles = null;
     pageSingleAddress = false;
     renderRecordSteppers();
     return;
@@ -398,14 +436,16 @@ async function refreshPageSections(force = false) {
     const prepared = await preparePageFrames(tab);
     frames = prepared.frames;
     const answers = await Promise.all(prepared.checked.map(async (frame) => {
-      if (frame.error) return { titles: [], singleAddress: false };
+      if (frame.error) return { titles: [], suffixedTitles: [], singleAddress: false };
       const response = await frame.request({ action: "pageSections", sections: sections.map(({ title, keys }) => ({ title, keys })) });
       return {
         titles: response && Array.isArray(response.titles) ? response.titles : [],
+        suffixedTitles: response && Array.isArray(response.suffixedTitles) ? response.suffixedTitles : [],
         singleAddress: Boolean(response && response.singleAddress),
       };
     }));
     titles = new Set(answers.flatMap((answer) => answer.titles));
+    pageSuffixedTitles = new Set(answers.flatMap((answer) => answer.suffixedTitles || []));
     singleAddress = answers.some((answer) => answer.singleAddress);
   } catch { /* an unreadable page shows no records; the link above the buttons still works */ }
   frames.forEach((frame) => frame.close && frame.close());
@@ -958,7 +998,16 @@ function acceptsDocument(accept, crmDocument) {
 
 function suggestedFor(upload, crmDocument) {
   const text = `${upload.label} ${upload.context}`.toLowerCase();
-  return Boolean(GROUP_HINTS[crmDocument.group]?.test(text) || TYPE_HINTS[crmDocument.documentType]?.test(text));
+  if (TYPE_HINTS[crmDocument.documentType]?.test(text)) return true;
+  if (crmDocument.group === "additional") {
+    // Generic documents suggest only for genuinely generic fields: a specific cue
+    // (passport, transcript, CV...) in the label/context wins over "supporting".
+    const specific = ["cv", "edu", "work_history", "eng_test", "reference", "visa_history", "visa_refusal", "passport"]
+      .some((group) => GROUP_HINTS[group]?.test(text)) ||
+      Object.values(TYPE_HINTS).some((hint) => hint.test(text));
+    return !specific && Boolean(GROUP_HINTS.additional?.test(text));
+  }
+  return Boolean(GROUP_HINTS[crmDocument.group]?.test(text));
 }
 
 // Bytes are fetched only when staff attach, inside an open CRM tab: the CRM session cookie is
@@ -1046,7 +1095,7 @@ function attachedBadge(key) {
   return `✓ Attached to ${fields[0]}${fields.length > 1 ? ` +${fields.length - 1} more` : ""}`;
 }
 
-function createPicker({ label, options, placeholder }) {
+function createPicker({ label, options, placeholder, initialValue }) {
   const root = document.createElement("div");
   root.className = "upload-choice-wrap";
   const trigger = document.createElement("button");
@@ -1108,6 +1157,17 @@ function createPicker({ label, options, placeholder }) {
   }
 
   renderOptions();
+
+  if (initialValue) {
+    const initialIndex = options.findIndex((option) => option.value === initialValue);
+    if (initialIndex >= 0) {
+      selected = initialValue;
+      optionNodes[initialIndex].setAttribute("aria-selected", "true");
+      valueText.className = "upload-choice-value";
+      valueText.textContent = options[initialIndex].text;
+      trigger.setAttribute("data-value", initialValue);
+    }
+  }
 
   function setHighlight(index) {
     highlighted = index;
@@ -1217,9 +1277,11 @@ function renderUploadRow({ frame, upload }) {
   const controls = document.createElement("div");
   controls.className = "upload-controls";
   const compatible = cache.documents.filter((item) => acceptsDocument(upload.accept, item));
+  const suggested = compatible.filter((item) => suggestedFor(upload, item));
   const picker = createPicker({
     label: upload.label,
     placeholder: "Choose a CRM document",
+    initialValue: suggested.length === 1 ? suggested[0].key : "",
     options: compatible.map((item) => ({
       value: item.key,
       text: `${item.groupLabel} · ${documentFileName(item)}${suggestedFor(upload, item) ? " (suggested)" : ""}`,
