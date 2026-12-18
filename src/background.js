@@ -3,7 +3,7 @@ importScripts("../config/build-mode.js", "../config/allowlist.js", "update-check
 const CACHE_KEY = "studentCache";
 const ALARM_NAME = "expire-student-cache";
 const UPDATE_ALARM = "check-for-update";
-const UPDATE_CHECK_MINUTES = 360;
+const UPDATE_CHECK_MINUTES = 30;
 const CACHE_ACTIONS = ["cacheStudent", "getStudentCache", "touchStudentCache", "recordAttachedDocument", "setRecordChoice", "clearStudentCache"];
 const MAX_FIELDS = 400;
 const MAX_TEXT_LENGTH = 4000;
@@ -164,7 +164,8 @@ async function checkForUpdate() {
 }
 
 async function scheduleUpdateChecks() {
-  if (!(await chrome.alarms.get(UPDATE_ALARM))) await chrome.alarms.create(UPDATE_ALARM, { periodInMinutes: UPDATE_CHECK_MINUTES });
+  const alarm = await chrome.alarms.get(UPDATE_ALARM);
+  if (!alarm || alarm.periodInMinutes !== UPDATE_CHECK_MINUTES) await chrome.alarms.create(UPDATE_ALARM, { periodInMinutes: UPDATE_CHECK_MINUTES });
 }
 
 chrome.runtime.onInstalled.addListener(() => {
