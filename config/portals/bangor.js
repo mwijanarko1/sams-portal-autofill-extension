@@ -26,6 +26,9 @@ const config = {
     middleName: ["#id_middlenames"],
     familyName: ["#id_surname"],
     previousName: ["#id_previous_surname"],
+    // Preferred name takes the CRM preferred given forename only (no given-name
+    // fallback here: the override scopes this control to that one key).
+    preferredGivenName: ["#id_prefname"],
     gender: ["#id_sex"],
     countryOfBirth: ["#id_birth_nation"],
     nationality: ["#id_nationality"],
@@ -62,6 +65,7 @@ const config = {
     middleName: ["middle name(s)", "middle name"],
     familyName: ["family name"],
     previousName: ["previous surname"],
+    preferredGivenName: ["preferred name"],
     gender: ["gender"],
     countryOfBirth: ["country of birth"],
     nationality: ["nationality"],
@@ -141,9 +145,6 @@ const config = {
     // Education institution country must not take applicant residence country
     "#id_country",
     "select[name='country']",
-    // Preferred name has no CRM key yet
-    "#id_prefname",
-    "input[name='prefname']",
     // International: no safe CRM source for these (visa number, refusal count,
     // course withdrawal, study level)
     "#id_study_level",
