@@ -7184,7 +7184,14 @@ function pageSuffixedSections(sections) {
   }).map(function (section) { return section.title; });
 }
 
+// The id of the mapped portal this page belongs to, or "" on an unmapped page.
+function activePortalId() {
+  var portal = refreshActivePortal();
+  return portal ? String(portal.id || portal.name || "") : "";
+}
+
 globalThis.SAMS_ENGINE = {
+  activePortalId,
   pageRecordSections,
   pageSuffixedSections,
   pageSingleAddress,

@@ -166,6 +166,35 @@ if (!globalThis.__SAMS_PORTAL_FILL_LOADED__) {
     return { attached: true, name: file.name };
   }
 
+  const CAPTURE_MAX_FIELDS = 500;
+  const CAPTURE_MAX_OPTIONS = 300;
+
+  // Field structure only: names, labels and select options. Typed values, the page title and
+  // surrounding text are never read, and nothing on the page is changed.
+  function captureFields() {
+    const fields = SAMS_ENGINE.scanFormFields({ mode: "full" })
+      .filter((field) => field.type !== "password")
+      .slice(0, CAPTURE_MAX_FIELDS)
+      .map((field) => ({
+        tag: field.tagName,
+        type: field.type,
+        name: clean(field.name),
+        id: clean(field.id),
+        label: clean(field.label),
+        placeholder: clean(field.placeholder),
+        title: clean(field.title),
+        autocomplete: clean(field.autocomplete, 60),
+        required: Boolean(field.required),
+        legend: clean(field.fieldsetLegend),
+        heading: clean(field.nearestHeading),
+        selector: clean(field.selector, 400),
+        options: Array.isArray(field.options)
+          ? field.options.slice(0, CAPTURE_MAX_OPTIONS).map((option) => ({ value: clean(option.value, 120), text: clean(option.text, 120) }))
+          : null,
+      }));
+    return { mappedPortal: SAMS_ENGINE.activePortalId(), path: location.pathname, hash: location.hash, fields };
+  }
+
   // One port per popup request, bound to this document. Navigation closes it, and the popup never reconnects.
   chrome.runtime.onConnect.addListener((port) => {
     if (port.name !== "sams-autofill") return;
@@ -180,7 +209,7 @@ if (!globalThis.__SAMS_PORTAL_FILL_LOADED__) {
       try { port.postMessage(response); } catch { /* port closed */ }
     };
     port.onMessage.addListener(async (message) => {
-      if (!message || !["prepare", "autofill", "listUploads", "showUpload", "attachDocument", "pageSections"].includes(message.action)) return;
+      if (!message || !["prepare", "autofill", "listUploads", "showUpload", "attachDocument", "pageSections", "captureFields"].includes(message.action)) return;
       if (message.action === "prepare") origin = message.origin;
       const problem = pageProblem(origin);
       if (problem) {
@@ -203,6 +232,14 @@ if (!globalThis.__SAMS_PORTAL_FILL_LOADED__) {
           .map((section) => ({ title: section.title.slice(0, 40), keys: section.keys.filter((key) => typeof key === "string").slice(0, 40) }));
         try {
           reply({ titles: SAMS_ENGINE.pageRecordSections(sections), suffixedTitles: SAMS_ENGINE.pageSuffixedSections ? SAMS_ENGINE.pageSuffixedSections(sections) : [], singleAddress: SAMS_ENGINE.pageSingleAddress() });
+        } catch (error) {
+          reply({ error: error.message || String(error) });
+        }
+        return;
+      }
+      if (message.action === "captureFields") {
+        try {
+          reply(captureFields());
         } catch (error) {
           reply({ error: error.message || String(error) });
         }

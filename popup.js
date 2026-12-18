@@ -22,6 +22,22 @@ const uploadGeneral = document.getElementById("uploadGeneral");
 const uploadFields = document.getElementById("uploadFields");
 const recordSteppers = document.getElementById("recordSteppers");
 const recordShowAll = document.getElementById("recordShowAll");
+const captureCard = document.getElementById("captureCard");
+const btnCapture = document.getElementById("btnCapture");
+const captureSummary = document.getElementById("captureSummary");
+const captureActions = document.getElementById("captureActions");
+const btnCaptureEmail = document.getElementById("btnCaptureEmail");
+const btnCaptureClear = document.getElementById("btnCaptureClear");
+const CAPTURE_KEY = "fieldCapture";
+const CAPTURE_EMAIL = "work@mikhailwijanarko.com";
+const CAPTURE_MAX_PAGES = 200;
+const CAPTURE_MAX_FIELDS = 500;
+const CAPTURE_MAX_OPTIONS = 300;
+const CAPTURE_TEXT_KEYS = ["tag", "type", "name", "id", "label", "placeholder", "title", "autocomplete", "legend", "heading", "selector"];
+// Pages captured from websites, kept in session storage so they survive the popup closing.
+let capturePages = [];
+let captureHere = false;
+let captureRevision = 0;
 // Titles of the record sections the open page can fill, or null when the page cannot be read.
 let pageSectionTitles = null;
 // Titles of record sections this page fills simultaneously per record (suffixed
@@ -1396,6 +1412,130 @@ async function clearStudent() {
   setStatus("info", "Student data cleared.");
 }
 
+const captureText = (value, max = 200) => (typeof value === "string" ? value.replace(/\s+/g, " ").trim().slice(0, max) : "");
+
+// The page is untrusted: keep only known text keys, clipped, and drop anything else it sent.
+function cleanCaptureField(field) {
+  if (!field || typeof field !== "object") return null;
+  const clean = Object.fromEntries(CAPTURE_TEXT_KEYS.map((key) => [key, captureText(field[key], key === "selector" ? 400 : 200)]));
+  clean.required = field.required === true;
+  clean.options = Array.isArray(field.options)
+    ? field.options.slice(0, CAPTURE_MAX_OPTIONS).map((option) => ({ value: captureText(option && option.value, 120), text: captureText(option && option.text, 120) }))
+    : null;
+  return clean;
+}
+
+// The query string and any ;session parameters never leave the page. A hash is kept only when it
+// looks like a route (#/apply/personal), so tokens in a fragment are dropped.
+function cleanCapturePage(origin, frameId, answer) {
+  const fields = (Array.isArray(answer.fields) ? answer.fields : []).slice(0, CAPTURE_MAX_FIELDS).map(cleanCaptureField).filter(Boolean);
+  return {
+    origin,
+    path: captureText(answer.path, 300).replace(/;[^/]*/g, ""),
+    hash: typeof answer.hash === "string" && /^#[\w\-./]{0,100}$/.test(answer.hash) ? answer.hash : "",
+    frame: frameId,
+    mappedPortal: captureText(answer.mappedPortal, 60),
+    capturedAt: new Date().toISOString(),
+    fields,
+  };
+}
+
+function renderCapture() {
+  const fieldCount = capturePages.reduce((sum, page) => sum + page.fields.length, 0);
+  const hosts = [...new Set(capturePages.map((page) => originOf(page.origin) && new URL(page.origin).hostname))];
+  captureCard.hidden = !captureHere && !capturePages.length;
+  btnCapture.hidden = !captureHere;
+  captureSummary.hidden = captureActions.hidden = !capturePages.length;
+  if (capturePages.length) {
+    captureSummary.textContent = `${capturePages.length} ${capturePages.length === 1 ? "page" : "pages"}, ${fieldCount} fields captured from ${hosts.join(", ")}.`;
+  }
+}
+
+async function loadCapture() {
+  const stored = await chrome.storage.session.get(CAPTURE_KEY);
+  capturePages = Array.isArray(stored[CAPTURE_KEY]) ? stored[CAPTURE_KEY] : [];
+  renderCapture();
+}
+
+// Capture is offered on any website Autofill can run on, mapped or not.
+async function refreshCaptureTarget() {
+  const revision = ++captureRevision;
+  let capturable = false;
+  try {
+    capturable = SAMS_ALLOWLIST.isFillTarget(originOf((await activeTab()).url));
+  } catch { /* an unreadable tab never offers capture */ }
+  if (revision !== captureRevision) return;
+  captureHere = capturable;
+  renderCapture();
+}
+
+async function capturePage() {
+  btnCapture.disabled = true;
+  setStatus("info", "Reading field names on this page...");
+  let frames = [];
+  try {
+    if (capturePages.length >= CAPTURE_MAX_PAGES) throw new Error("This capture holds the most pages it can. Download and email it, then clear it.");
+    const tab = await approvedTab(SAMS_ALLOWLIST.isFillTarget,
+      "Open the university application page first. Field capture does not run on SAMS CRM, Campora, or browser pages.");
+    const origin = originOf(tab.url);
+    const prepared = await preparePageFrames(tab);
+    frames = prepared.frames;
+    const answers = await Promise.all(prepared.checked.map(async (frame) => {
+      if (frame.error) return frame;
+      const response = await frame.request({ action: "captureFields" });
+      return response && !response.error ? { frameId: frame.frameId, answer: response } : { frameId: frame.frameId, error: (response && response.error) || FRAME_NO_RESPONSE };
+    }));
+    const captured = answers.filter((item) => item.answer).map((item) => cleanCapturePage(origin, item.frameId, item.answer)).filter((page) => page.fields.length);
+    if (!captured.length) throw new Error(answers.find((item) => item.error)?.error || "No form fields were found on this page. Open the form step and try again.");
+    const same = (page, other) => page.origin === other.origin && page.path === other.path && page.hash === other.hash && page.frame === other.frame;
+    capturePages = capturePages.filter((page) => !captured.some((fresh) => same(page, fresh))).concat(captured);
+    await chrome.storage.session.set({ [CAPTURE_KEY]: capturePages });
+    renderCapture();
+    const fieldCount = captured.reduce((sum, page) => sum + page.fields.length, 0);
+    setStatus("success", `Captured ${fieldCount} fields. Go to the next page and capture again, or download and email when you are done.`);
+  } catch (error) {
+    setStatus("error", error.message || String(error));
+  } finally {
+    frames.forEach((frame) => frame.close && frame.close());
+    btnCapture.disabled = false;
+  }
+}
+
+function clickLink(href, download) {
+  const link = document.createElement("a");
+  link.href = href;
+  if (download) link.download = download;
+  document.body.append(link);
+  link.click();
+  link.remove();
+}
+
+// Runs synchronously inside the click so the browser keeps the user gesture for both the download and the mail app.
+function downloadAndEmail() {
+  if (!capturePages.length) return;
+  const host = new URL(capturePages[0].origin).hostname;
+  const fileName = `sams-portal-fields-${host.replace(/[^A-Za-z0-9.-]/g, "-")}-${new Date().toISOString().slice(0, 10)}.json`;
+  const fieldCount = capturePages.reduce((sum, page) => sum + page.fields.length, 0);
+  const report = { format: "sams-portal-fields", version: 1, extensionVersion: chrome.runtime.getManifest().version, exportedAt: new Date().toISOString(), pages: capturePages };
+  const url = URL.createObjectURL(new Blob([JSON.stringify(report, null, 2)], { type: "application/json" }));
+  clickLink(url, fileName);
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+  const subject = `Portal fields: ${host}`;
+  const body = `Attach the file that was just downloaded: ${fileName}\n\nPages: ${capturePages.length}\nFields: ${fieldCount}`;
+  clickLink(`mailto:${CAPTURE_EMAIL}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`);
+  setStatus("success", `Saved ${fileName} to your Downloads folder. Attach it to the email that opened.`);
+}
+
+async function clearCapture() {
+  capturePages = [];
+  await chrome.storage.session.remove(CAPTURE_KEY);
+  renderCapture();
+  setStatus("info", "Captured fields cleared.");
+}
+
+btnCapture.addEventListener("click", capturePage);
+btnCaptureEmail.addEventListener("click", downloadAndEmail);
+btnCaptureClear.addEventListener("click", clearCapture);
 btnCopy.addEventListener("click", copyFromCrm);
 btnAutofill.addEventListener("click", autofill);
 btnClear.addEventListener("click", clearStudent);
@@ -1412,13 +1552,14 @@ SAMS_UPDATE.available().then((update) => {
   updateBanner.href = update.url;
   updateBanner.hidden = false;
 }).catch(() => {});
-window.addEventListener("focus", () => { refreshSiteAccess(); refreshPageSections(); });
-chrome.tabs.onActivated.addListener(() => { refreshSiteAccess(); refreshPageSections(); });
+window.addEventListener("focus", () => { refreshSiteAccess(); refreshPageSections(); refreshCaptureTarget(); });
+chrome.tabs.onActivated.addListener(() => { refreshSiteAccess(); refreshPageSections(); refreshCaptureTarget(); });
 chrome.tabs.onUpdated.addListener((tabId, change) => {
-  if (change.url || change.status === "complete") refreshPageSections();
+  if (change.url || change.status === "complete") { refreshPageSections(); refreshCaptureTarget(); }
   if ((!siteAccessTarget || siteAccessTarget.tabId === tabId) && (change.url || change.status === "complete")) refreshSiteAccess();
 });
 recordShowAll.addEventListener("click", () => { showAllRecords = !showAllRecords; renderRecordSteppers(); });
 chrome.permissions?.onAdded?.addListener(refreshSiteAccess);
 chrome.permissions?.onRemoved?.addListener(refreshSiteAccess);
 refreshSiteAccess();
+loadCapture().then(refreshCaptureTarget).catch(() => {});

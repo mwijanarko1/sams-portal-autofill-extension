@@ -75,6 +75,17 @@
     .action-row { display: flex; gap: 8px; }
     .action-row > button { flex: 1 1 0; min-width: 0; margin: 0; padding-inline: 8px; }
     #siteAccessHint { overflow-wrap: anywhere; }
+    #captureCard { margin: 0 0 12px; padding: 0; background: transparent; color: #64748b; font-size: 11px; }
+    #captureCard[hidden] { display: none; }
+    #captureCard > summary { color: #64748b; font-weight: 400; text-align: center; text-decoration: underline; text-underline-offset: 2px; }
+    #captureCard > summary:hover { color: #262261; }
+    #captureCard[open] { padding: 10px 12px; border: 1px solid #e0e7ff; border-radius: 12px; background: white; }
+    #captureCard[open] > summary { margin-bottom: 6px; text-align: left; }
+    .capture-actions { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
+    .capture-actions[hidden] { display: none; }
+    .capture-actions > button:first-child { flex: 1 1 0; margin: 0; }
+    #captureSummary { margin-top: 8px; }
+    #captureSummary[hidden] { display: none; }
     .upload-row { padding: 8px 0; border-top: 1px solid #eef2ff; }
     #uploadGeneral { padding-bottom: 8px; border-bottom: 1px solid #eef2ff; }
     .upload-row:first-child { border-top: 0; }
@@ -182,6 +193,16 @@
       <div id="recordSteppers" hidden></div>
       <button id="recordShowAll" type="button" class="record-link" hidden></button>
     </section>
+    <details id="captureCard" hidden>
+      <summary>Autofill not working on this website?</summary>
+      <p class="meta">If autofill misses fields or fills the wrong ones, capture the field names on each page, then email them to us. No typed values are read and nothing is filled.</p>
+      <button id="btnCapture" type="button" class="secondary" hidden>Capture fields on this page</button>
+      <p id="captureSummary" class="meta" hidden></p>
+      <div id="captureActions" class="capture-actions" hidden>
+        <button id="btnCaptureEmail" type="button">Download and email</button>
+        <button id="btnCaptureClear" type="button" class="clear">Clear</button>
+      </div>
+    </details>
     <a id="updateBanner" class="update" target="_blank" rel="noopener" hidden></a>
     <section id="documentsCard" class="card" hidden>
       <div id="uploadGeneral"></div>
