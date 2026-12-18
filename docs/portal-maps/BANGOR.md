@@ -2,6 +2,10 @@
 
 Mapping update: 2026-10-28. Passport nation now follows nationality, and UK visa refusal uses UK-specific evidence or an explicit no-refusal-history value. See [approved rules](APPROVED-RULES.md). Inventory and historical live checks below keep their original dates; the new rules have synthetic extension coverage.
 
+Full-coverage re-audit: 2026-12-18. Every reachable pane was re-walked live on the test draft (no save): the inventory below still matches control-for-control. Preferred name is now explicitly mapped to the CRM `preferredGivenName` key (the one newly mapped field; see the Personal table and the coverage accounting near the end). Programme and restricted-admissions pages redirect to Personal until Personal is saved, so they were not re-walkable without saving; their 2026-10-23 inventory stands.
+
+Multi-record round: 2026-12-18. No Bangor pane holds a second-record block. Education (`/apply/education/` redirects straight to the singular `/apply/education/form/`) and Employment (`/apply/employment/` → `/apply/employment/form/`) each render exactly one block per page load — every inventoried id counted exactly once on the live walk, with no second form or formset. Further CRM education/work records therefore have no simultaneous Bangor target: one entry is saved, the next entry's form is opened, and the popup stepper re-aims the primary blocks at the chosen record. No suffixed mappings were added, and no config change was needed. The remaining asked fields were rechecked against every CRM/Campora key and none has a settling source (see the accounting near the end).
+
 **Origin:** `https://apps.bangor.ac.uk`
 **Login used for inventory:** agent apply account at `/apply/account/login/?next=/apply/agent/`
 **Inventory date:** 2026-10-23 (full re-inventory; supersedes 2026-10-08)
@@ -45,7 +49,7 @@ control alone; the reason is in the next section.
 | `#id_middlenames` | Middle name(s) | text | `middleName` | Mapped |
 | `#id_surname` | Family name | text **required** | `familyName` | Mapped |
 | `#id_previous_surname` | Previous surname | text | `previousName` | Mapped |
-| `#id_prefname` | Preferred name | text | — | Manual: no CRM key |
+| `#id_prefname` | Preferred name | text | `preferredGivenName` | Mapped (2026-12-18): the CRM preferred given forename only; no given-name fallback, so it stays blank when the CRM holds none |
 | `#id_dob_day` | Date of birth | select **required** | `dateOfBirth` | Split date |
 | `#id_dob_month` | Date of birth | select **required** | `dateOfBirth` | Split date |
 | `#id_dob_year` | Date of birth | select **required** | `dateOfBirth` | Split date |
@@ -126,8 +130,8 @@ supervisor field and a free-text project title.
 | Control | Label | Type | Status |
 |---|---|---|---|
 | `#id_part_time` | Will you study full time or part time? | select (Full/Part) | Blocked: application choice |
-| `#id_term_month` | Starting | select, required | Blocked: starting term is an application choice, not a CRM value |
-| `#id_point_of_entry` | Point of entry | select (Year 1/2/3), required | Blocked: no CRM key; must not take an intake value |
+| `#id_term_month` | Starting | select, required | Blocked: staff course choice for the restricted programme; the CRM preferred intake is a general preference and does not settle this programme's starting term |
+| `#id_point_of_entry` | Point of entry | select (Year 1/2/3), required | Blocked: staff course choice; no CRM key settles the entry year, and an intake value must not be copied into it |
 | `#id_academic_contact` | Academic contact | text | Blocked: Bangor supervisor name; no CRM key, never invented |
 | `input#id_title` | Title (research project) | text, required | Blocked: free-text project title, not a salutation |
 | `#id_passcode` | Passcode | password | Blocked by `input[type='password']` |
@@ -189,8 +193,10 @@ supervisor field and a free-text project title.
 
 | Control | Label | Type | CRM key | Status |
 |---|---|---|---|---|
-| `first_language_english_or_welsh` | Is your first language either English or Welsh? | radio | — | Manual: "English or Welsh" is not the CRM first-language question |
-| `welsh_comms` | Receive communications in Welsh? | radio | — | Manual: application preference |
+| `first_language_english_or_welsh` | Is your first language either English or Welsh? | radio | — | Manual: the CRM first-language answer settles English only. A "not English" answer still leaves Welsh open, so the source measures something else than this English-or-Welsh question |
+| `welsh_comms` | Receive communications in Welsh? | radio | — | Manual: application preference, no CRM source |
+
+Consistency with International (checked live 2026-12-18): the International pane asks no English-language or English-test question at all — no first-language, medium-of-instruction or test control exists there (see its table). The Language pane above is the only place Bangor asks about language, and it asks only the two radios listed. There is no English-test name, score or date control anywhere in the inventoried Bangor journey, so `englishTestName` and the score keys have nothing to map to: portal does not ask, nothing to map.
 
 ### Finance (`/apply/finance/`)
 
@@ -207,6 +213,26 @@ supervisor field and a free-text project title.
 | `#id_awarded` | Have you been awarded this funding? | radio | — | Manual: application answer |
 | `#id_admission_offer_required` | Require an offer of admission to apply? | radio | — | Manual: application answer |
 | `#id_file` | Evidence of financial award | file | — | Manual: document attach |
+
+## Uploads (2026-12-18)
+
+Every file input stays manual in the portal UI (the engine blocks `input[type='file']`); staff attach documents themselves, and the popup suggests a CRM/Campora document group from the field label. Re-walked live 2026-12-18:
+
+| Pane | File control | Label | Expected CRM/Campora group |
+|---|---|---|---|
+| International | `#id_passport_file` | Copy of current passport | `passport` |
+| International | `#id_european_settlement_file` | EUSS or Leave to Remain evidence | `visa_history` |
+| International | `#id_dependent_visa_file` | Copy of dependent visa | `visa_history` |
+| International | `#id_visa_file` | Copy of visa | `visa_history` |
+| International | `#id_refused_visa_file` | Evidence of visa refusal | `visa_refusal` |
+| International | `#id_course_incomplete_file` | Withdrawal/suspension notification | `additional` |
+| Education | `#id_transcript_file` | Academic transcript (required) | `edu` |
+| Education | `#id_certificate_file` | Qualification certificate | `edu` |
+| Education | `#id_reference_file` | Academic reference | `reference` |
+| Employment | `#id_reference_file` | Employment reference | `reference` |
+| Finance | `#id_file` | Evidence of financial award | `additional` |
+
+No upload control exists on Personal, Additional Information, Contact Details or Language. The `cv`, `eng_test` and `work_history` groups have no Bangor upload target (there is no CV or English-test upload anywhere in this journey); the employment reference letter pairs with `reference`, per its label.
 
 ## Split dates
 
@@ -232,8 +258,7 @@ accepts that, ISO dates and `YYYY-MM`. Live CRM values are what matter here.
 
 | Control | Reason |
 |---|---|
-| Preferred name | No CRM key |
-| State | No CRM key; explicitly blocked |
+| State | No structured CRM state source; explicitly blocked (the address-text county the engine can peel is not a settled answer for this country-dependent select) |
 | Institution country (education) | Applicant residence must not be copied into it |
 | Responsibilities (employment) | No CRM key |
 | Disability, residency, previous-Bangor, Language questions | Application answers with no CRM source |
@@ -247,6 +272,16 @@ accepts that, ISO dates and `YYYY-MM`. Live CRM values are what matter here.
 | Submit / Save and Continue | Draft-only policy |
 | Login email/password and chat widget | Never filled |
 
+## Full-coverage accounting (2026-12-18)
+
+Re-walked live on the test draft (no save): 107 substantive controls across Personal, International, Additional Information, Contact Details, Education, Employment, Language and Finance (submit buttons and the chat widget excluded; Programme/restricted carried from the 2026-10-23 inventory because they redirect to Personal until it is saved).
+
+- **Explicitly mapped: 49 inputs by id, plus the `refused_visa` radio group** (recount at parent integration 2026-12-18; Codex review nit). Every mapped control has an explicit `selectorOverrides` entry or a `splitDates` spec in `config/portals/bangor.js`; no Bangor pane relies on generic label matching for a mapped field. Generic matching remains only the engine fallback for uninventoried controls on matched pages, with the blocked list above keeping it away from every inventoried manual control.
+- **Newly mapped:** Preferred name (`#id_prefname` ← `preferredGivenName`, blank when the CRM holds none; existing portal values still win).
+- **Derivations verified in engine code:** passport nation of issue follows nationality (`passportIssueNation`); UK visa refusal is Yes only for a UK-specific refusal record and No only for an explicit no-refusal flag (`ukVisaRefusal`). Direct-code on 2026-12-18: the passport-nation select filled from nationality; the refusal radios sit in a hidden conditional section, so they received no live fill (0) — the derivation itself is unchanged and answers only when the section is shown and the evidence settles it.
+- **Still manual (59 inputs):** 11 file uploads (see Uploads); 26 radio inputs (13 application-answer questions: settlement, dependent visa, enrolled, refusal, withdrawal, previous-Bangor, disability, registered-elsewhere, UK-continuous, first-language-English-or-Welsh, Welsh comms, funding-awarded, admission-offer-required — no settling CRM source, or the source measures something else as noted per row); 22 other controls (state, institution country, responsibilities, study level, visa number, refusal count, withdrawal details/date, disability details, scholarship name/authority/country/amounts/value — no matching source, or a different meaning than the nearest CRM key).
+- **Multi-record (2026-12-18):** live re-walk found no second-record block on any pane. Education form: 1 main form, 21 controls, each inventoried id present once (`#id_institution`, `#id_qualification_title`, `#id_result`, the three file inputs ×1). Employment form: 1 main form, 16 controls, each inventoried id once (`#id_employer`, `#id_position`, `#id_responsibilities`, `#id_reference_file`). Personal, International, Additional Information, Contacts, Language and Finance likewise hold single sets of their inventoried ids. `/apply/education/` and `/apply/employment/` redirect to their singular forms, so there is no list page carrying simultaneous blocks either; the popup record stepper re-aiming the primary blocks remains the way to fill further records one entry at a time. Remaining-field source recheck: the reader supplies no institution country for an education record (the Previous Study Abroad country text measures a different record), no duties/responsibilities text for a work record, no state, and no visa-number, refusal-count, withdrawal or scholarship keys; the admission-preference `preferredLevel` measures the intended application level, not the conditional current-enrolment study level. Nothing further was mappable, so `config/portals/bangor.js` is unchanged this round.
+
 ## Missing from portal surface
 
 - No applicant email field on Personal, Contact or International.
@@ -259,3 +294,5 @@ accepts that, ISO dates and `YYYY-MM`. Live CRM values are what matter here.
 - **Live engine run (synthetic CRM map, 2026-10-23).** Personal, Contact, Education, Employment, Finance, and Programme filled the mapped controls and kept existing values. International filled `visaType` and both visa date ranges. No wrong-section matches remained after the blocked-control updates.
 - **Automated tests.** `test/bangor.test.js`, and the Bangor cases in `npm run test:e2e`.
 - **Not done.** A live CRM Copy to Autofill run on a fresh draft. Sanitized HTML fixtures of the real pages.
+- **Full-coverage re-walk (2026-12-18, no save).** Signed in on the test draft through PinchTab (`sams-inventory`); all controls on the eight reachable panes were blank. Direct-code injection of the portal files + engine (in-page only, nothing saved, fills discarded by navigation): Personal filled 9 controls (title, forename, surname, gender, nationality, country of birth, date-of-birth split ×3) with an existing Preferred-name value preserved, then filled Preferred name alone (1) once cleared — the new map; International filled passport nation of issue (1) from nationality, refusal radios hidden so 0 there; Contact Details filled 5 (address line 1, city, postcode, country, phone); Education filled 3 (institution, qualification title, grades) with the institution-country select correctly left blank. Programme/restricted panes redirect to Personal until Personal is saved, so they remain on the 2026-10-23 inventory. Popup verification waits for the operator `/build`.
+- **Multi-record re-walk (2026-12-18, no save).** The `sams-inventory` session was already authenticated; every pane above was re-walked counting controls by id (values never read into the report). Education and employment forms each hold one block (counts in the accounting above), so no suffixed direct-code fill was run this round (0 fills — there is no second block to fill). Config syntax checked with `node --check`; popup verification waits for the operator `/build`.

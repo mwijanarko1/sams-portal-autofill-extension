@@ -6,6 +6,8 @@ last_verified: 2026-10-25
 
 Reader update: 2026-10-28. Home Address, reference contacts and refusal evidence now have consumers in the [approved portal rules](APPROVED-RULES.md). The original inventory and live result below are historical, not a new acceptance run.
 
+Source-pull update: 2026-12-18. The reader also GETs the read-only address edit fragment for structured city/postcode/country components (see Mapped keys and the 2026-12-18 section below). The statement hunt found no statement text field on Campora or in the CRM, so no `personalStatement` text is emitted by either reader.
+
 Supervised first-pass inventory of Campora APPLY as a second Copy source. This records the
 origin, profile route, DOM map and deliberate omissions. It is not live CRM-to-portal
 acceptance.
@@ -49,7 +51,7 @@ Each `table.list_table` follows its section's `.main_title`.
 | Test Score | `.test_score_level` plus the score/`Overall` cell |
 | Work Experience | Company Name, Designation, Duration (start and end dates; open-ended records keep start only) |
 | Passport Details | Passport Number, Duration (issue and expiry only) |
-| References | Name, Phone, Email; only the first saved record |
+| References | Name, Phone, Email; saved records are suffixed from the second record on (see Limitations) |
 | Visa Refusal | Country from a recognised, visible section table when available; summary Yes/No alone is not UK-specific evidence |
 | Visa History | Not read: a prior visa type is not the current visa type |
 
@@ -86,17 +88,19 @@ enter the fill engine's heuristic matching.
 | Visa Type | `visaType` | Summary value only |
 | Prev Visa Refusal | `hasVisaRefusal` | Summary Yes/No; Yes alone cannot answer the UK question |
 | Visa Refusal table | `visaRefusalCountry` | Read only when a recognised visible table supplies the country |
-| References table | `referenceName`, `referencePhone`, `referenceEmail` | Referee contacts, never applicant contacts |
+| References table | `referenceName`, `referencePhone`, `referenceEmail` | Referee contacts, never applicant contacts; further saved referees are suffixed (`referenceName2`, `referencePhone2`, `referenceEmail2`, …) up to record 5 |
 | Contact No | `phone` | Dial code and number are joined |
 | Email | `email` | |
 | Emergency contact rows | `emergencyName`, `emergencyPhone`, `emergencyEmail`, `emergencyRelationship` | Scoped to the emergency block |
 | Emergency contact name | `emergencyFirstName`, `emergencyLastName` | Derived from `emergencyName` |
-| Present Address | `location` | Free text |
-| Home Address | `permanentAddress` | Separate free text. The Copy step keeps it whole; at fill time the engine peels a trailing country, postcode and city off it (see CRM-LEAD-PROFILE.md, "Address text at fill time") |
-| Education History | `institutionName`, `degree`, `major`, `grade`, `studyDates`, `startDate`, `endDate`, `studyStartYear`, `studyEndYear` | First record only |
-| Test Score | `englishTestName`, `testDate`, `overallScore`, `listeningScore`, `readingScore`, `writingScore`, `speakingScore` | First saved test only |
-| Work Experience | `cvCurrentEmployer`, `cvCurrentJobTitle`, `cvWorkStartDate`, `cvWorkEndDate` | First record only; open-ended `- N/A` keeps the start date |
-| Passport Details | `passportNumber`, `passportIssueDate`, `passportExpiryDate` | Dates come from the record table |
+| Present Address | `location` | Free text from the summary, plus structured present components below |
+| Home Address | `permanentAddress` | Separate free text from the summary, plus structured permanent components below. The Copy step keeps it whole apart from the shared permanent-tail strip in `finalizeProfile`; at fill time the engine also peels a trailing country, postcode and city off any address text (see CRM-LEAD-PROFILE.md, "Address text at fill time") |
+| Address edit fragment, Present | `city`, `postcode`, `countryName` | Read-only GET of `sub-content/apply_profile_address_info_edit`; labels `City (Present)`, `Zip Code (Present)`, `Country (Present)` (country is a select; the selected option text is copied) |
+| Address edit fragment, Permanent | `permanentCity`, `permanentPostcode`, `permanentCountry` | Same GET; labels `City (Permanent)`, `Zip Code (Permanent)`, `Country (Permanent)` (country is a select) |
+| Education History | `institutionName`, `degree`, `major`, `grade`, `studyDates`, `startDate`, `endDate`, `studyStartYear`, `studyEndYear` | Records beyond the first carry the record number (`institutionName2`, `degree2`, …) up to record 5 |
+| Test Score | `englishTestName`, `testDate`, `overallScore`, `listeningScore`, `readingScore`, `writingScore`, `speakingScore` | Saved tests beyond the first carry the record number (`englishTestName2`, `overallScore2`, …) up to record 5 |
+| Work Experience | `cvCurrentEmployer`, `cvCurrentJobTitle`, `cvWorkStartDate`, `cvWorkEndDate` | Records beyond the first are suffixed up to record 5; open-ended `- N/A` keeps the start date |
+| Passport Details | `passportNumber`, `passportIssueDate`, `passportExpiryDate` | Dates come from the record table; records beyond the first are suffixed up to record 5 |
 | Application header | `preferredUniversity`, `preferredCourse`, `preferredIntake`, `preferredStartMonth`, `preferredStartYear` | |
 | Campora Ref | `studentId` | Falls back to the apply id in the URL |
 
@@ -112,9 +116,11 @@ values are intentionally left alone:
   The Passport Details table supplies the real issue and expiry dates.
 - **Student Quality**, **Level badge** and the per-section Yes/No radios: visible but not
   consumed.
-- **City, postcode and country**: shown only in the edit form
-  (`apply_profile_address_info_edit`), not in the visible summary. They are left for manual
-  entry rather than guessed from the free-text address.
+- **City, postcode and country in the visible summary**: not shown there, and never guessed
+  from the free-text address. Since the 2026-12-18 source-pull round they are instead read
+  from the read-only address edit fragment (`apply_profile_address_info_edit`, a GET like the
+  documents reader's sub-content fragments) when that fragment carries all six evidenced
+  structured controls; any failure degrades to the free-text summary addresses.
 - **Reference organisation/address/text**, **passport Comments/Status**, raw work duration text and prior-visa history tables: no consumer or unsupported semantics. Reference name, phone and email and the Home Address now have explicit consumers.
 - Application Status, University Ref, Student Decision, Agent, document statuses, tasks,
   remarks, timelines and uploaded documents.
@@ -131,9 +137,15 @@ values are intentionally left alone:
 
 - The combined Name is split on the final token. Suffixes and compound family names need
   manual review.
-- Education, test, work and passport records keep only the first saved entry, matching the
-  existing single-value cache contract.
-- Reference contacts and refusal country also keep one record. Missing structured address components prevent automatic same-address answers. Refusal-table support is source-shape based; the recorded Campora fixture has no saved refusal and therefore proves only its explicit No path. No new live refusal record was inspected.
+- Education, test, work, passport and reference records are read through the shared
+  `readRecords` machinery (`MAX_RECORDS = 5`): the first record keeps the plain keys and
+  records 2 to 5 are stored suffixed (`institutionName2`, `referenceName2`, …). The Campora
+  output filter keeps a suffixed key only when its plain base key is a consumed key, so
+  unsupported suffixed fields (for example a second reference's source) stay dropped.
+- Structured address components are copied only when the address edit fragment returns the
+  evidenced six-control shape; otherwise Copy keeps the free-text summary addresses and
+  structured components stay absent, so no same-address answer is inferred from an
+  incomplete pair. Refusal-table support is source-shape based; the recorded Campora fixture has no saved refusal and therefore proves only its explicit No path. No new live refusal record was inspected.
 - A lead with several applications must have the intended application open; the Application
   tab values belong to the current `apply_id`.
 - Only one live Campora run is recorded (see "Live result"). It does not cover Greenwich, Manchester, several samples, or a field-by-field value check.
@@ -152,9 +164,49 @@ One supervised run without saving, with the real loaded extension in a visible C
 
 This is one application, one portal, and one draft. The runner does not check that the existing draft belongs to the selected Campora applicant. Treat it as a smoke test of field filling without saving.
 
+## Source-pull expansion (2026-12-18, read-only probes on the designated test applicant)
+
+Evidence shapes only; no applicant values were recorded. All probes were GET/DOM reads via
+PinchTab on the `sams-inventory` profile; nothing was submitted or saved.
+
+- **Structured address.** `GET /applyuser/sub-content/apply_profile_address_info_edit?lead_id=<lead>&apply_id=<apply>`
+  returned 200 HTML carrying, besides hidden `_token`/`lead_id` fields and the two address
+  textareas (`permanent_address` labelled Home Address, `present_address` labelled Present
+  Address), six prefilled structured controls: text inputs `city` (City (Present)),
+  `zip_code_present` (Zip Code (Present)) and `permanentcity` (City (Permanent)),
+  `zip_code_permanent` (Zip Code (Permanent)), plus country selects `nationality_present`
+  (Country (Present)) and `nationality_permanent` (Country (Permanent)) with 251 options
+  each and a non-placeholder option selected. The reader now parses exactly those six
+  controls (by control name, falling back to the evidenced labels) into `city`, `postcode`,
+  `countryName`, `permanentCity`, `permanentPostcode`, `permanentCountry`, keeping the
+  summary free-text `location`/`permanentAddress`. The whole structured pass is skipped
+  unless all six marker controls are present, and any fetch/parse failure (including the
+  8-second timeout) degrades to the free-text behaviour. The fragment's own form action is
+  a POST endpoint and is never submitted. The primary-info edit fragment was also probed:
+  its `Current City` duplicates the present city already carried by the address fragment,
+  so it is not fetched.
+- **Statement hunt (negative).** The loaded Profile summary/sections and the Application
+  pane were scanned for controls or labels matching statement / purpose / motivation: no
+  hits and no textareas in either surface. Campora therefore produces no statement text and
+  the reader emits no `personalStatement` from Campora; a statement file, if uploaded in
+  Campora, is a document (the documents reader's `additional` group), not copied text.
+- **Second referee / further records.** On the designated test applicant the Campora
+  references section rendered only its Yes/No radios (no saved reference table), and the
+  education and passport `list_table`s each had one visible body row, so multi-row values
+  were not live-observed on that lead. The emission path itself is the shared headed-table
+  `readRecords` machinery already used for education/passport on this page: a references
+  table with the evidenced Name/Phone/Email headers would emit `referenceName2` /
+  `referencePhone2` / `referenceEmail2` for a second saved referee (and likewise suffixed
+  education, work, test and passport records up to record 5). No reader change was needed
+  for suffixed records beyond adding the structured address keys to the Campora output
+  allow-list.
+
 ## Read-only section endpoints
 
-Observed while mapping; all were GET requests with the staff session:
+Observed while mapping; all were GET requests with the staff session. The reader itself now
+GETs `apply_profile_address_info_edit` (with `lead_id`/`apply_id`, same pattern as the
+documents reader) for the structured address components above; it never posts to that
+form's action:
 
 ```text
 sub-content/crm_profile

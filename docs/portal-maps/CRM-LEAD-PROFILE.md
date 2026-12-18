@@ -1,6 +1,8 @@
 # SAMS CRM lead management and the Profile tab
 
-Portal-consumer update: 2026-10-28. Explicit permanent address fields now feed home/permanent controls; present address fields feed correspondence/mailing. Reference name, email and phone feed Greenwich's referee form. Nationality, residence, education end date and refusal records support the [approved derived answers](APPROVED-RULES.md). Source extraction still keeps one saved record per section.
+Portal-consumer update: 2026-10-28. Explicit permanent address fields now feed home/permanent controls; present address fields feed correspondence/mailing. Reference name, email and phone feed Greenwich's referee form. Nationality, residence, education end date and refusal records support the [approved derived answers](APPROVED-RULES.md).
+
+Source-pull update: 2026-12-18. The Profile tab's headed record tables (and the test-score table) emit records 2 to 5 suffixed through the shared `readRecords` machinery, so a second saved referee, education, work, test or passport record is copied as `referenceName2`/`referenceEmail2`/`referencePhone2` and equivalents. The statement hunt found no statement text field anywhere in the CRM (see "Not covered by Copy"), so the reader emits no `personalStatement` text from the CRM either.
 
 Inventory date: **2026-10-23**. Source of truth for the mapping is [`config/crm-source.js`](../../config/crm-source.js) and [`src/crm-reader.js`](../../src/crm-reader.js). This note records what the live CRM actually shows, so a future maintainer can re-check coverage without guessing labels.
 
@@ -186,7 +188,7 @@ Columns: Company Name, Designation, Duration.
 
 Columns: Name, Reference Source, Phone, Email.
 
-`referenceName`, `referenceSource`, `referencePhone`, `referenceEmail`. The checked radio sets `hasReference`.
+`referenceName`, `referenceSource`, `referencePhone`, `referenceEmail`. The checked radio sets `hasReference`. Further saved referees in this table are emitted suffixed (`referenceName2`, `referenceSource2`, `referencePhone2`, `referenceEmail2`, …) up to record 5 by the shared record machinery.
 
 ### Passport Details
 
@@ -216,7 +218,7 @@ Columns: Visa Type, Country, Purpose, Duration.
 6. If there is no Profile tab (older layout), read the visible page in place.
 7. Keep the **first** non-empty value for each key. Values shown as `N/A`, `-`, `Not Applicable`, `No X Found.` or `No X available.` are treated as absent. Table header cells are never values.
 
-Only one saved entry per section is copied because `studentCache.fields` is a flat key/value map. Multi-row data (second degree, second passport, and so on) is visible in CRM but not stored. Documents remain a separate list from [`src/crm-documents.js`](../../src/crm-documents.js).
+The Profile tab's headed record tables and the test-score table copy up to five saved records (`MAX_RECORDS = 5`): the first keeps the plain keys and records 2 to 5 are stored suffixed (`institutionName2`, `cvCurrentEmployer2`, `passportNumber2`, `referenceName2`, …), with the study-year derivations applied per record in `finalizeProfile`. The Applications saved-list pass still copies only the first `.single_part` entry, because the Profile tab lists the same records and wins on shared keys; suffixed records therefore come from the Profile tab on layouts that have one. Documents remain a separate list from [`src/crm-documents.js`](../../src/crm-documents.js).
 
 ## Not covered by Copy
 
@@ -224,7 +226,8 @@ Only one saved entry per section is copied because `studentCache.fields` is a fl
 - Remarks, COMMS, Tasks, Documents, Action Required, Email Logs, Applications list.
 - Applications stage panels when their tracker is not mounted. Copy still reads the visible application form, but saved list entries and any unrendered panel fields are omitted. A second Copy after Profile has removed the tracker can lose Applications-only values until the lead page is reloaded.
 - Portal credentials or Student Portal access state beyond the header capsule text.
-- Anything below the first saved entry in a list section.
+- Anything below the first saved entry in an Applications `.single_part` list (the Profile tab pass covers records 2 to 5 suffixed instead; see Reader behaviour).
+- Personal statement text. A 2026-12-18 read-only hunt on the designated test applicant (linked from its Campora test profile) found no statement, purpose or motivation text control anywhere: the Applications view rendered no stage tracker or visible form on that lead, the Profile tab's only statement hit is a section title instructing staff to upload the personal statement in Additional Documents under the Documents tab (no text control in that section; its row holds the funding/sidebar controls), and the Documents tab itself has no statement textarea. The CRM therefore stores a statement as a document, already listed by the documents reader's `additional` group. No `personalStatement` key is emitted, and no mapping was invented for it.
 - Hidden edit forms that the CRM has not rendered. The reader never opens an edit dialog or Add form.
 
 ## Tests and live checks
