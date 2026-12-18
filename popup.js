@@ -25,10 +25,12 @@ const recordShowAll = document.getElementById("recordShowAll");
 const captureCard = document.getElementById("captureCard");
 const btnCapture = document.getElementById("btnCapture");
 const captureSummary = document.getElementById("captureSummary");
+const captureNotes = document.getElementById("captureNotes");
 const captureActions = document.getElementById("captureActions");
 const btnCaptureEmail = document.getElementById("btnCaptureEmail");
 const btnCaptureClear = document.getElementById("btnCaptureClear");
 const CAPTURE_KEY = "fieldCapture";
+const CAPTURE_NOTES_KEY = "fieldCaptureNotes";
 const CAPTURE_EMAIL = "work@mikhailwijanarko.com";
 const CAPTURE_MAX_PAGES = 200;
 const CAPTURE_MAX_FIELDS = 500;
@@ -1452,8 +1454,9 @@ function renderCapture() {
 }
 
 async function loadCapture() {
-  const stored = await chrome.storage.session.get(CAPTURE_KEY);
+  const stored = await chrome.storage.session.get([CAPTURE_KEY, CAPTURE_NOTES_KEY]);
   capturePages = Array.isArray(stored[CAPTURE_KEY]) ? stored[CAPTURE_KEY] : [];
+  captureNotes.value = captureText(stored[CAPTURE_NOTES_KEY], 2000);
   renderCapture();
 }
 
@@ -1516,23 +1519,27 @@ function downloadAndEmail() {
   const host = new URL(capturePages[0].origin).hostname;
   const fileName = `sams-portal-fields-${host.replace(/[^A-Za-z0-9.-]/g, "-")}-${new Date().toISOString().slice(0, 10)}.json`;
   const fieldCount = capturePages.reduce((sum, page) => sum + page.fields.length, 0);
-  const report = { format: "sams-portal-fields", version: 1, extensionVersion: chrome.runtime.getManifest().version, exportedAt: new Date().toISOString(), pages: capturePages };
+  const notes = captureNotes.value.trim().slice(0, 2000);
+  const report = { format: "sams-portal-fields", version: 1, extensionVersion: chrome.runtime.getManifest().version, exportedAt: new Date().toISOString(), notes, pages: capturePages };
   const url = URL.createObjectURL(new Blob([JSON.stringify(report, null, 2)], { type: "application/json" }));
   clickLink(url, fileName);
   setTimeout(() => URL.revokeObjectURL(url), 10000);
   const subject = `Portal fields: ${host}`;
-  const body = `Attach the file that was just downloaded: ${fileName}\n\nPages: ${capturePages.length}\nFields: ${fieldCount}`;
+  const body = `Attach the file that was just downloaded: ${fileName}\n\nPages: ${capturePages.length}\nFields: ${fieldCount}${notes ? `\n\nNotes:\n${notes.slice(0, 800)}` : ""}`;
   clickLink(`mailto:${CAPTURE_EMAIL}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`);
   setStatus("success", `Saved ${fileName} to your Downloads folder. Attach it to the email that opened.`);
 }
 
 async function clearCapture() {
   capturePages = [];
-  await chrome.storage.session.remove(CAPTURE_KEY);
+  captureNotes.value = "";
+  await chrome.storage.session.remove([CAPTURE_KEY, CAPTURE_NOTES_KEY]);
   renderCapture();
   setStatus("info", "Captured fields cleared.");
 }
 
+// Saved on every keystroke: the popup closes the moment staff click back into the portal.
+captureNotes.addEventListener("input", () => chrome.storage.session.set({ [CAPTURE_NOTES_KEY]: captureNotes.value.slice(0, 2000) }));
 btnCapture.addEventListener("click", capturePage);
 btnCaptureEmail.addEventListener("click", downloadAndEmail);
 btnCaptureClear.addEventListener("click", clearCapture);
