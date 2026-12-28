@@ -130,7 +130,11 @@ Twenty identical rows. Each row has five controls:
 |---|---|---|---|
 | Row 1 (`#ud91*`) | Level, Subject, Grade | `degree`, `major`, `grade` | Mapped |
 | Row 1 date (`#ud91month`, `#ud91year`) | Date Awarded / Expected | `endDate`; `graduationYear` fallback | Split date |
-| Rows 2-20 (`#ud92*`..`#ud110*`) | Level, Subject, Grade, Month, Year | None | Blocked: the extension copies one qualification |
+| Rows 2-5 (`#ud92*`..`#ud95*`) | Level, Subject, Grade | `degreeN`, `majorN`, `gradeN` | Mapped inside the Qualifications form only; not yet verified live |
+| Rows 2-5 dates | Date Awarded / Expected | `endDateN`; `graduationYearN` fallback | Split date, visible selects only; not yet verified live |
+| Rows 6-20 (`#ud96*`..`#ud110*`) | Level, Subject, Grade, Month, Year | None | Blocked: the readers copy at most five education records |
+
+Row N takes education record N. A row from 2 to 5 that holds a value its record does not match stays manual whole. This includes a select whose option text differs from the CRM text, so a row the extension filled can stay untouched, and unlisted, on a second Autofill. Rows 2 to 5 also stay manual while row 1 holds anything that does not match the first record, so a draft that already has a later record in row 1 does not get it twice. A record with no end date is compared by its graduation year. While rows 2 to 5 are on the page, the popup record choice does not move records into row 1. Previous / Current Education still uses the chosen record.
 
 ### Statistical Information
 
@@ -218,6 +222,8 @@ Verified live on 2026-10-23. Each pass is a draft-only UI change; the extension 
 | `endDate` | `bwskapcl.P_DispAppPrvCollege` | `#end_date_dd`, `#end_date_mm`, `#end_date_yyyy` |
 | `endDate` | `bwskapcl.P_DispQuals` | `#ud91month`, `#ud91year` |
 | `graduationYear` | `bwskapcl.P_DispQuals` | `#ud91year` |
+| `endDate2`..`endDate5` | `bwskapcl.P_DispQuals` | `#ud92month`/`year` to `#ud95month`/`year` |
+| `graduationYear2`..`graduationYear5` | `bwskapcl.P_DispQuals` | `#ud92year` to `#ud95year` |
 | `preferredIntake` | `bwskapln.P_DispAppPlan` | `#p_month`, `#p_year` |
 
 `#bday_*` is Date of Birth on Statistical Information but Employment Start Date on
@@ -233,7 +239,7 @@ Employment / Supporting Info. The page and form patterns keep the two uses apart
 | Unsupported referee fields | No reference address, organisation, fax or reference-text source |
 | Disability, care status, parents' HE, UK entry dates | Sensitive or application-specific |
 | Confidential contact name/password | Nominated access |
-| Qualification rows 2-20 | The extension copies one qualification, even when CRM contains more |
+| Qualification rows 6-20 | The readers copy at most five education records |
 | Institution address on Previous Education | Must not take the applicant address |
 | Teacher-training subject | No CRM key |
 | Signature checkboxes, Continue/Submit | Draft-only policy |

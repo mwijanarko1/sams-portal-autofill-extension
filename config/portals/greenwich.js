@@ -10,6 +10,10 @@ const MAILING_FORM = "form[action*='bwskaadr.P_ProcAppAddr1']:has(input[name='ws
 // (:has cannot nest, so these repeat the form test without the :has in PERMANENT_FORM.)
 const PERMANENT_PAGE = "body:has(form[action*='bwskaadr.P_ProcAppAddr1'] input[name='wsct'][value='ADDR1'])";
 const MAILING_PAGE = "body:has(form[action*='bwskaadr.P_ProcAppAddr1'] input[name='wsct'][value='ADDR2'])";
+// Qualifications is a 20 row grid (#ud91* to #ud110*). Row 1 takes the chosen or first education
+// record. Rows 2 to 5 take records 2 to 5, only inside the Qualifications form.
+const QUALS_FORM = "form[action*='bwskapcl.P_ProcQuals']";
+const GRID_ROWS = [2, 3, 4, 5].map((record) => ({ record, id: 90 + record }));
 const config = {
   id: "greenwich",
   name: "University of Greenwich",
@@ -78,6 +82,11 @@ const config = {
     degree: ["#ud91qualtype"],
     major: ["#ud91subject"],
     grade: ["#ud91grade"],
+    ...Object.fromEntries(GRID_ROWS.flatMap(({ record, id }) => [
+      [`degree${record}`, [`${QUALS_FORM} #ud${id}qualtype`]],
+      [`major${record}`, [`${QUALS_FORM} #ud${id}subject`]],
+      [`grade${record}`, [`${QUALS_FORM} #ud${id}grade`]],
+    ])),
     preferredCourse: ["#p_program_code"],
     preferredRoute: ["#p_mode_poe"],
     cvCurrentEmployer: ["#ud11"],
@@ -86,6 +95,37 @@ const config = {
     personalStatement: ["#p_sarstmt_desc"],
     funding: ["#ud35"],
   },
+  // Grid rows take several education records at once on Qualifications only. Previous / Current
+  // Education still takes the one record staff chose.
+  suffixedSectionsByPage: true,
+  // A grid row holding a value its record does not match stays manual whole, so records never mix.
+  // The year is compared with graduationYear only when the record has no end date. graduationYear
+  // lists no control of its own: it is only blocked with its row.
+  recordGroups: [
+    // Row 1 holding anything but the first record (a draft filled with a later one) keeps rows 2-5
+    // manual, so that record is not entered twice. Row 1 itself is not blocked.
+    {
+      selectors: {
+        degree: `${QUALS_FORM} #ud91qualtype`,
+        major: `${QUALS_FORM} #ud91subject`,
+        grade: `${QUALS_FORM} #ud91grade`,
+        endDate: { month: `${QUALS_FORM} #ud91month`, year: `${QUALS_FORM} #ud91year` },
+      },
+      fallbacks: { endDate: "graduationYear" },
+      blocks: GRID_ROWS.flatMap(({ record }) =>
+        ["degree", "major", "grade", "endDate", "graduationYear"].map((key) => `${key}${record}`)),
+    },
+    ...GRID_ROWS.map(({ record, id }) => ({
+      selectors: {
+        [`degree${record}`]: `${QUALS_FORM} #ud${id}qualtype`,
+        [`major${record}`]: `${QUALS_FORM} #ud${id}subject`,
+        [`grade${record}`]: `${QUALS_FORM} #ud${id}grade`,
+        [`endDate${record}`]: { month: `${QUALS_FORM} #ud${id}month`, year: `${QUALS_FORM} #ud${id}year` },
+        [`graduationYear${record}`]: [],
+      },
+      fallbacks: { [`endDate${record}`]: `graduationYear${record}` },
+    })),
+  ],
   // No separate country-code field: phone values keep their dialling prefix.
   phoneKeepsDialPrefix: true,
   // Keep synonyms narrow; avoid generic "e-mail address" / "address line 1"
@@ -130,6 +170,14 @@ const config = {
     { key: "endDate", page: "bwskapcl\\.P_DispAppPrvCollege", form: "bwskapcl\\.P_ProcAppPrvCollege", day: "#end_date_dd", month: "#end_date_mm", year: "#end_date_yyyy" },
     { key: "endDate", page: "bwskapcl\\.P_DispQuals", form: "bwskapcl\\.P_ProcQuals", month: "#ud91month", year: "#ud91year" },
     { key: "graduationYear", page: "bwskapcl\\.P_DispQuals", form: "bwskapcl\\.P_ProcQuals", year: "#ud91year" },
+    ...GRID_ROWS.flatMap(({ record, id }) => {
+      const spec = { page: "bwskapcl\\.P_DispQuals", form: "bwskapcl\\.P_ProcQuals", visibleOnly: true };
+      const year = `${QUALS_FORM} #ud${id}year`;
+      return [
+        { ...spec, key: `endDate${record}`, month: `${QUALS_FORM} #ud${id}month`, year },
+        { ...spec, key: `graduationYear${record}`, year },
+      ];
+    }),
     { key: "preferredIntake", page: "bwskapln\\.P_DispAppPlan", form: "bwskapln\\.P_ProcAppPlan", month: "#p_month", year: "#p_year" },
   ],
   blockedControls: [
@@ -225,10 +273,15 @@ const config = {
     "#p_month",
     "#p_year",
     "#ud138",
-    // Qualification rows 2-20 (#ud92*..#ud110*): the extension copies one qualification,
-    // so only row 1 may fill; otherwise a repeat click duplicates it into row 2.
-    ...Array.from({ length: 19 }, (_, i) =>
-      ["qualtype", "subject", "grade", "month", "year"].map((field) => `#ud${92 + i}${field}`)
+    // Grid rows 2-5 fill only inside the Qualifications form; their dates are split-date targets.
+    ...GRID_ROWS.flatMap(({ id }) => [
+      ...["qualtype", "subject", "grade"].map((field) => `#ud${id}${field}:not(${QUALS_FORM} #ud${id}${field})`),
+      `#ud${id}month`,
+      `#ud${id}year`,
+    ]),
+    // Rows 6-20 (#ud96*..#ud110*): the readers copy at most five education records.
+    ...Array.from({ length: 15 }, (_, i) =>
+      ["qualtype", "subject", "grade", "month", "year"].map((field) => `#ud${96 + i}${field}`)
     ).flat(),
   ],
 };

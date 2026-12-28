@@ -186,7 +186,7 @@ API tables are evidence for a first check. They are not acceptance tests. They d
 | Explicit split dates | Page-scoped Greenwich and Bangor configs | Required | Correct date for each section. Preselected parts kept. |
 | Phones | Portal-specific dial-prefix handling | Required | UK and non-UK examples. Maxlength reporting. |
 | Address context | Applicant residence does not fill institution or referee context | Required | Negative fixtures for education and referee |
-| Qualification limits | Greenwich qualification row 1 only | Required | No rows 2 to 20 on the first or repeat fill |
+| Qualification limits | Greenwich qualification rows 1 to 5, one education record each | Required | No rows 6 to 20 on the first or repeat fill. No record repeated across rows. |
 | Repeat Autofill | Existing values kept, no duplicate mappings | Required | Same values and event counts on the second click |
 | Result reporting | Filled, existing, missing, unmatched, manual categories | Required | Same outcomes. Partial frame failures visible. |
 | Repeated injection | Guards in reader and handler. Portal configs do not duplicate. | Required | Reload, inject, and fill many times with no duplicate listeners |
