@@ -137,9 +137,8 @@ const config = {
     // (passportGateKeys, LSBU pattern): possession evidence plus an unexpired
     // expiry known to month precision, and no conflicting passport value on the
     // page. Country of issue follows nationality (approved assumption) through
-    // the strict country picker. The UK-national, data-consent, visa-required
-    // and previous-UK-study answers stay manual (blocked below): no approved
-    // Bradford derivation settles them.
+    // the strict country picker. The data-consent answer stays manual (blocked
+    // below).
     passportNumber: [`${BRADFORD_PA} #IPQ_OA_PPTNUM`],
     passportIssueNation: [`${BRADFORD_PA} #IPQ_OA_TPPTCTY`],
     // Evidence-gated derivations only (engine DERIVED_KEYS, LSBU pattern; mapped
@@ -147,9 +146,11 @@ const config = {
     // only for a United Kingdom national (every other case stays blank for staff),
     // and previous-UK-study takes Yes only when the structured previous-study
     // destination resolves to the United Kingdom. Both are exact-only selects below,
-    // so a fuzzy nearest label never substitutes. The UK-national status answer
-    // (#IPQ_OA_UKNAT) and its consent box stay manual: citizenship possession and
-    // nationality status are different questions and no derived key settles UKNAT.
+    // so a fuzzy nearest label never substitutes. The UK-national answer takes Yes
+    // only for a United Kingdom nationality: one CRM nationality cannot prove there
+    // is no British one, so every other case stays manual. Passport possession
+    // plays no part in it. Its consent box stays manual.
+    ukNational: [`${BRADFORD_PA} #IPQ_OA_UKNAT`],
     requiresUkVisa: [`${BRADFORD_PA} #IPQ_OA_VISA`],
     previousUkStudy: [`${BRADFORD_PA} #IPQ_OA_UKSTUDY`],
     // Funding source 1 only. Only self-funded CRM values name one option here.
@@ -165,10 +166,11 @@ const config = {
   // the valid-passport check passes (engine passportGateKeys / requiresValidPassport).
   passportGateKeys: ["passportNumber", "passportIssueDate", "passportIssueNation", "passportExpiryDate"],
   // Funding takes only the exact mapped "Self or Family" label (engine exactOnlySelects):
-  // a fuzzy nearest label never substitutes when that option is absent. The two
+  // a fuzzy nearest label never substitutes when that option is absent. The three
   // Passport-panel derivations above are exact-only for the same reason.
   exactOnlySelects: [
     `${BRADFORD_FD} #IPQ_OA_TFINSUP1`,
+    `${BRADFORD_PA} #IPQ_OA_UKNAT`,
     `${BRADFORD_PA} #IPQ_OA_VISA`,
     `${BRADFORD_PA} #IPQ_OA_UKSTUDY`,
   ],
@@ -550,10 +552,8 @@ const config = {
     // Personal Statement upload-mode answer stays manual (Manchester pattern):
     // staff answer it, then the statement textarea fills on a further pass
     "#IPQ_OA_PS_NEEDED",
-    // Passport and Visa answers with no approved Bradford derivation: UK-national
-    // status and its data consent stay manual (visa-required and previous-UK-study
-    // now fill only under their evidence-gated derivations above, exact-only)
-    "#IPQ_OA_UKNAT",
+    // Passport and Visa: the data consent stays manual (UK-national, visa-required
+    // and previous-UK-study fill only under their evidence-gated derivations above)
     "#IPQ_OA_UKNA_DATA",
     "#IPQ_OA_UKPLENG",
     "#IPQ_OA_UKPVISA",
@@ -604,7 +604,7 @@ const config = {
     `${BRADFORD_QU} select:not(#IPQ_OA_QEQEC1):not(#IPQ_OA_QESUC1):not(#IPQ_OA_QGRD1):not(#IPQ_OA_QCOM1):not(#IPQ_OA_ENGLANGT):not(#IPQ_OA_ENGTYPE):not(#IPQ_OA_IELTSLIST):not(#IPQ_OA_IELTSWRIT):not(#IPQ_OA_IELTSREAD):not(#IPQ_OA_IELTSSPEA):not(#IPQ_OA_IELTSTOT):not(#IPQ_OA_QEQEC2):not(#IPQ_OA_QEQEC3):not(#IPQ_OA_QEQEC4):not(#IPQ_OA_QEQEC5):not(#IPQ_OA_QESUC2):not(#IPQ_OA_QESUC3):not(#IPQ_OA_QESUC4):not(#IPQ_OA_QESUC5):not(#IPQ_OA_QGRD2):not(#IPQ_OA_QGRD3):not(#IPQ_OA_QGRD4):not(#IPQ_OA_QGRD5):not(#IPQ_OA_QCOM2):not(#IPQ_OA_QCOM3):not(#IPQ_OA_QCOM4):not(#IPQ_OA_QCOM5)`,
     `${BRADFORD_EX} select`,
     `${BRADFORD_PS} select`,
-    `${BRADFORD_PA} select:not(#IPQ_OA_TPPTCTY):not(#IPQ_OA_VISA):not(#IPQ_OA_UKSTUDY)`,
+    `${BRADFORD_PA} select:not(#IPQ_OA_TPPTCTY):not(#IPQ_OA_UKNAT):not(#IPQ_OA_VISA):not(#IPQ_OA_UKSTUDY)`,
     `${BRADFORD_FD} select:not(#IPQ_OA_TFINSUP1)`,
     `${BRADFORD_PD} textarea`,
     `${BRADFORD_CD} textarea`,
