@@ -5475,6 +5475,11 @@ async function autofillPage(fieldMap, fields, followUp, rebuilt, guard) {
   var depth = Number(followUp) || 0;
   rebuilt = rebuilt || [];
   if (!ACTIVE_PORTAL) return autofillGeneric(fieldMap, fields, guard);
+  // A sign-in route inside a mapped portal's pages takes no writes at all. It stays matched,
+  // so shared matching cannot take it over either.
+  if ((ACTIVE_PORTAL.blockedPathMatchers || []).some(function (matcher) { return matcher.test(location.pathname); })) {
+    return { mapping: ACTIVE_PORTAL.name, filled: [], skipped: [], skippedEmpty: [], skippedExisting: [], skippedSelect: [], unmatched: [], noCrmValue: [], manualReview: [] };
+  }
   // The follow-up pass reads the same CRM map, so same-address answers never see a split line.
   var crmMap = fieldMap;
   fieldMap = withDerivedKeys(fieldMap);

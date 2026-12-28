@@ -12,6 +12,14 @@ Multi-record round: 2026-12-18. No Bangor pane holds a second-record block. Educ
 **Config:** `config/portals/bangor.js`
 **Raw captures:** not in this repository (they can contain applicant-like data); this document records the inventory by result.
 
+## Sign-in guard (2026-12-28)
+
+A live test found Autofill writing the email box on the sign-in screen after a session
+expired, because `/apply/account/login/` sits inside the `/apply/` page matcher.
+Autofill now writes nothing on that path, with or without the trailing slash or a query.
+The sign-in form's control ids were not inventoried, so the guard is by path.
+Live retest pending.
+
 ## Journey shape
 
 After sign-in the application hub is `/apply/menu/`. Sections:

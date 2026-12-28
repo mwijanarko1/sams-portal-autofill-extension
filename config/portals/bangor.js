@@ -17,6 +17,9 @@ const config = {
     "/apply/language/",
     "/apply/finance/",
   ],
+  // The sign-in page sits under /apply/, so it matches this portal. Nothing is written there,
+  // including after an expired session redirects to it (the ?next= query is not tested).
+  blockedPathMatchers: [/^\/apply\/account\/login\/?$/],
   // Exact ids from live inventory 2026-10-23 on apps.bangor.ac.uk (all sections).
   // Programme (/apply/course/lookup/) is open once Personal is saved. Split dates
   // are filled only by the splitDates specs below; generic matching never touches them.
