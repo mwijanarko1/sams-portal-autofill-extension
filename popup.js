@@ -42,14 +42,12 @@ let captureHere = false;
 let captureRevision = 0;
 // Titles of the record sections the open page can fill, or null when the page cannot be read.
 let pageSectionTitles = null;
-// Titles of record sections this page fills simultaneously per record (suffixed
-// block mappings): the stepper must not re-aim those sections at one record.
-let pageSuffixedTitles = null;
 // True when the open page is a single address form, so staff can pick Present or Permanent.
 let pageSingleAddress = false;
 let showAllRecords = false;
 let pageSectionsRevision = 0;
 let cache = null;
+let filling = false;
 let expiryTimer = null;
 let siteAccessTarget = null;
 let siteAccessRevision = 0;
@@ -60,7 +58,7 @@ let uploadPickers = [];
 let uploadRows = [];
 // The document staff chose once for every field. A row's own choice overrides it.
 let generalPicker = null;
-let scannedCopiedAt = 0;
+let scannedCopyId = "";
 const MIME_TYPES = {
   pdf: "application/pdf",
   jpg: "image/jpeg",
@@ -321,28 +319,27 @@ function chosenRecord(section) {
 // details section in FIELD_SECTIONS carries hasPassport), so it is preserved through
 // the loop below. Without it, a later record lacking hasPassport2 would lose the No,
 // and that record's number and expiry would pass the engine's valid-passport gate.
-function fieldsForFill() {
-  const map = { ...cache.fields };
-  const explicitNoPassport = (cache.fields && String(cache.fields.hasPassport || "").trim().toLowerCase() === "no")
-    ? cache.fields.hasPassport
+function fieldsForFill(fields, records, suffixedTitles) {
+  const map = { ...fields };
+  const explicitNoPassport = String(fields.hasPassport || "").trim().toLowerCase() === "no"
+    ? fields.hasPassport
     : null;
-  repeatingSections(map).forEach((section) => {
-    const record = chosenRecord(section);
+  records.forEach(({ section, record }) => {
     if (record === 1) return;
     // Simultaneous multi-block sections keep every record on its plain/suffixed
     // keys: re-aiming the plain keys at one record would duplicate it into block 1.
-    if (pageSuffixedTitles && pageSuffixedTitles.has(section.title)) return;
+    if (suffixedTitles.has(section.title)) return;
     section.keys.forEach((key) => {
-      const value = cache.fields[`${key}${record}`];
+      const value = fields[`${key}${record}`];
       if (value) map[key] = value; else delete map[key];
     });
   });
   // Applicant-level has* flags (work experience, study gap, reference, visa history)
   // are not per-record values: keep the plain flag when the chosen record lacks its
   // own suffixed flag, so a gate keyed on it does not go blank on record 2+.
-  repeatingSections(map).forEach((section) => {
-    (section.keys || []).forEach((key) => {
-      if (/^has[A-Z]/.test(key) && cache.fields[key] && !map[key]) map[key] = cache.fields[key];
+  records.forEach(({ section }) => {
+    section.keys.forEach((key) => {
+      if (/^has[A-Z]/.test(key) && fields[key] && !map[key]) map[key] = fields[key];
     });
   });
   if (explicitNoPassport !== null) map.hasPassport = explicitNoPassport;
@@ -364,7 +361,7 @@ function recordSummary(section, record) {
 
 async function chooseRecord(choices) {
   try {
-    const response = await runtimeMessage({ action: "setRecordChoice", choices });
+    const response = await runtimeMessage({ action: "setRecordChoice", choices, copyId: cache?.copyId });
     cache = response.cache || null;
   } catch (error) {
     setStatus("error", error.message || String(error));
@@ -441,7 +438,6 @@ async function refreshPageSections(force = false) {
   const sections = cache ? repeatingSections(cache.fields) : [];
   if (!sections.length && !hasAddressPair()) {
     pageSectionTitles = null;
-    pageSuffixedTitles = null;
     pageSingleAddress = false;
     renderRecordSteppers();
     return;
@@ -454,16 +450,14 @@ async function refreshPageSections(force = false) {
     const prepared = await preparePageFrames(tab);
     frames = prepared.frames;
     const answers = await Promise.all(prepared.checked.map(async (frame) => {
-      if (frame.error) return { titles: [], suffixedTitles: [], singleAddress: false };
+      if (frame.error) return { titles: [], singleAddress: false };
       const response = await frame.request({ action: "pageSections", sections: sections.map(({ title, keys }) => ({ title, keys })) });
       return {
         titles: response && Array.isArray(response.titles) ? response.titles : [],
-        suffixedTitles: response && Array.isArray(response.suffixedTitles) ? response.suffixedTitles : [],
         singleAddress: Boolean(response && response.singleAddress),
       };
     }));
     titles = new Set(answers.flatMap((answer) => answer.titles));
-    pageSuffixedTitles = new Set(answers.flatMap((answer) => answer.suffixedTitles || []));
     singleAddress = answers.some((answer) => answer.singleAddress);
   } catch { /* an unreadable page shows no records; the link above the buttons still works */ }
   frames.forEach((frame) => frame.close && frame.close());
@@ -585,7 +579,7 @@ function renderCache() {
   clearInterval(expiryTimer);
   studentCard.hidden = !cache;
   if (!btnCopy.classList.contains("busy")) btnCopy.textContent = cache ? "Copy again" : "Copy from CRM";
-  btnAutofill.disabled = !cache;
+  btnAutofill.disabled = filling || !cache;
   btnDocuments.hidden = !(cache && cache.documents && cache.documents.length);
   renderFields(cache && cache.fields);
   renderDocuments(cache && cache.documents);
@@ -711,9 +705,8 @@ async function copyDocuments(tabId) {
 // While Copy runs the button names the step in progress, as the CRM page reports it.
 let copyingTabId = null;
 
-// Each label stays up for a minimum time, so fast steps can still be read. Later labels wait in a queue.
+// Keep progress readable during Copy and show the newest step when it updates.
 const COPY_LABEL_MS = 700;
-let copyLabelQueue = [];
 let copyLabelShownAt = 0;
 let copyLabelTimer = null;
 
@@ -725,38 +718,22 @@ function showCopyLabel(text) {
   copyLabelShownAt = Date.now();
 }
 
-function pumpCopyLabels() {
-  if (copyLabelTimer || !copyLabelQueue.length) return;
-  const wait = Math.max(0, copyLabelShownAt + COPY_LABEL_MS - Date.now());
-  copyLabelTimer = setTimeout(() => {
-    copyLabelTimer = null;
-    if (copyLabelQueue.length) showCopyLabel(copyLabelQueue.shift());
-    pumpCopyLabels();
-  }, wait);
-}
-
 function setCopyLabel(text) {
   if (!btnCopy.classList.contains("busy")) return;
-  copyLabelQueue.push(text);
-  pumpCopyLabels();
+  clearTimeout(copyLabelTimer);
+  const wait = copyLabelShownAt + COPY_LABEL_MS - Date.now();
+  if (wait > 0) {
+    copyLabelTimer = setTimeout(() => showCopyLabel(text), wait);
+  } else {
+    copyLabelTimer = null;
+    showCopyLabel(text);
+  }
 }
 
 function resetCopyLabels() {
   clearTimeout(copyLabelTimer);
   copyLabelTimer = null;
-  copyLabelQueue = [];
   copyLabelShownAt = 0;
-}
-
-// Resolves when every queued label has been shown for its minimum time.
-function copyLabelsDone() {
-  return new Promise((resolve) => {
-    const check = () => {
-      if (!copyLabelQueue.length && !copyLabelTimer && Date.now() >= copyLabelShownAt + COPY_LABEL_MS) resolve();
-      else setTimeout(check, 50);
-    };
-    check();
-  });
 }
 
 chrome.runtime.onMessage.addListener((message, sender) => {
@@ -798,11 +775,10 @@ async function copyFromCrm() {
     // A good Copy needs no message: the student card shows the copy time and expiry. Only a failure to read documents is worth saying.
     if (listing.failed) setStatus("warning", "CRM documents could not be read, so attach them manually.");
     else statusArea.replaceChildren();
-    await copyLabelsDone();
   } catch (error) {
-    resetCopyLabels();
     setStatus("error", error.message || String(error));
   } finally {
+    resetCopyLabels();
     copyingTabId = null;
     btnCopy.classList.remove("busy");
     btnCopy.removeAttribute("aria-busy");
@@ -882,15 +858,15 @@ function connectFrame(tabId, frame) {
 
 function mergeResults(results) {
   const merged = { filled: [], skippedExisting: [], noCrmValue: [], manualReview: [], unmatched: [] };
-  const filledKeys = new Set();
   for (const result of results) {
     for (const key of Object.keys(merged)) {
       if (Array.isArray(result[key])) merged[key].push(...result[key]);
     }
-    for (const item of result.filled || []) if (item.name) filledKeys.add(item.name);
   }
+  // A key one frame filled or found already answered is not a miss because another frame lacks it.
+  const reportedKeys = new Set([...merged.filled, ...merged.skippedExisting].map((item) => item.name).filter(Boolean));
   // Extra records (institutionName2) are copied for reference only, so they are not reported as misses.
-  merged.unmatched = [...new Set(merged.unmatched)].filter((key) => !filledKeys.has(key) && !(typeof key === "string" && isExtraRecordKey(key)));
+  merged.unmatched = [...new Set(merged.unmatched)].filter((key) => !reportedKeys.has(key) && !(typeof key === "string" && isExtraRecordKey(key)));
   return merged;
 }
 
@@ -915,6 +891,8 @@ async function preparePageFrames(tab) {
 }
 
 async function autofill() {
+  if (filling) return;
+  filling = true;
   btnAutofill.disabled = true;
   setStatus("info", "Filling empty fields on this page...");
   let frames = [];
@@ -927,15 +905,28 @@ async function autofill() {
     // The worker cache is authoritative: Clear, expiry, or a new Copy elsewhere must win over this popup's memory.
     await refreshCache();
     if (!cache) throw new Error("No copied student is available. Copy from CRM again before Autofill.");
-    const fieldMap = fieldsForFill();
-    const usedRecords = repeatingSections(cache.fields).map((section) => ({ section, record: chosenRecord(section) }));
-    // The address choice is a record too, but it never moves on by itself: one form takes one address.
-    const addressUsed = pageSingleAddress && hasAddressPair() ? { section: ADDRESS_SECTION, record: chosenRecord(ADDRESS_SECTION) } : null;
+    const copyId = cache.copyId;
+    const fields = cache.fields;
+    const records = repeatingSections(fields).map((section) => ({ section, record: chosenRecord(section) }));
+    const sections = records.map(({ section: { title, keys } }) => ({ title, keys }));
+    const addressRecord = hasAddressPair() ? chosenRecord(ADDRESS_SECTION) : null;
     const outcomes = await Promise.all(checked.map(async (frame) => {
       if (frame.error) return frame;
-      const response = await frame.request({ action: "autofill", fieldMap, addressChoice: chosenRecord(ADDRESS_SECTION) === 2 ? "permanent" : "present" });
+      const routing = sections.length || addressRecord
+        ? await frame.request({ action: "recordRouting", sections, checkAddress: Boolean(addressRecord) })
+        : { suffixedTitles: [], singleAddress: false };
+      if (!routing || !Array.isArray(routing.suffixedTitles)) {
+        return { frameId: frame.frameId, error: routing?.error || FRAME_NO_RESPONSE };
+      }
+      const suffixedTitles = new Set(routing.suffixedTitles);
+      const response = await frame.request({
+        action: "autofill",
+        copyId,
+        fieldMap: fieldsForFill(fields, records, suffixedTitles),
+        addressChoice: routing.singleAddress && addressRecord === 2 ? "permanent" : "present",
+      });
       return response && !response.error
-        ? { frameId: frame.frameId, documentId: frame.documentId, report: response }
+        ? { frameId: frame.frameId, report: response, suffixedTitles, singleAddress: routing.singleAddress }
         : { frameId: frame.frameId, documentId: frame.documentId, error: (response && response.error) || FRAME_NO_RESPONSE };
     }));
     const reports = outcomes.filter((outcome) => outcome.report).map((outcome) => outcome.report);
@@ -943,24 +934,32 @@ async function autofill() {
     if (!reports.length) throw new Error(failures[0].error);
     const result = mergeResults(reports);
     // A section that took values from its record moves on, so the next empty form gets the next record.
-    const filledNames = new Set(result.filled.map((item) => item.name));
     const advance = {};
-    usedRecords.forEach(({ section, record }) => {
-      if (record < section.count && section.keys.some((key) => filledNames.has(key))) advance[section.title] = record + 1;
-    });
     const used = {};
-    usedRecords.forEach(({ section, record }) => {
-      if (section.keys.some((key) => filledNames.has(key))) used[section.title] = record;
+    records.forEach(({ section, record }) => {
+      const filledPickedRecord = outcomes.some((outcome) => outcome.report && !outcome.suffixedTitles.has(section.title)
+        && outcome.report.filled.some((item) => section.keys.includes(item.name)));
+      if (filledPickedRecord) {
+        used[section.title] = record;
+        if (record < section.count) advance[section.title] = record + 1;
+      }
     });
-    if (addressUsed && addressUsed.section.keys.some((key) => filledNames.has(key))) used[ADDRESS_SECTION.title] = addressUsed.record;
+    if (addressRecord && outcomes.some((outcome) => outcome.singleAddress
+      && outcome.report.filled.some((item) => ADDRESS_SECTION.keys.includes(item.name)))) {
+      used[ADDRESS_SECTION.title] = addressRecord;
+    }
     const advanceNote = Object.entries(advance).map(([title, record]) => ` Next ${title.toLowerCase()} fill uses record ${record}.`).join("");
     // Kept from Chrome: one successful frame counts as activity. All-frame failure threw above.
     const touched = await runtimeMessage(Object.keys(advance).length || Object.keys(used).length
-      ? { action: "setRecordChoice", choices: advance, used }
-      : { action: "touchStudentCache" });
+      ? { action: "setRecordChoice", choices: advance, used, copyId }
+      : { action: "touchStudentCache", copyId });
     cache = touched.cache || null;
     renderCache();
-    if (failures.length) {
+    if (reports.some((report) => report.cancelled)) {
+      setStatus("warning", `Autofill stopped because the copied student was replaced, cleared or expired. ${result.filled.length} fields were filled with the previous copy. Review the page before continuing.`);
+    } else if (touched.copyChanged) {
+      setStatus("warning", `The copied student changed during Autofill. ${result.filled.length} fields were filled with the previous copy. Review the page before continuing.`);
+    } else if (failures.length) {
       setStatus("warning", `${result.filled.length} fields filled in ${reports.length} of ${outcomes.length} page frames. Some frames were not filled: review the whole page before continuing.${advanceNote}`);
       addList("Frames not filled", failures.map((failure) => `Frame ${failure.frameId}: ${failure.error}`));
     } else if (reports.some((report) => !report.mapping)) {
@@ -980,6 +979,7 @@ async function autofill() {
     setStatus("error", error.message || String(error));
   } finally {
     frames.forEach((frame) => frame.close && frame.close());
+    filling = false;
     btnAutofill.disabled = !cache;
   }
 }
@@ -1079,18 +1079,25 @@ async function attachToUpload(frame, upload, row) {
     // The worker cache is authoritative: Clear, expiry, or a new Copy must win over this popup's rows.
     await refreshCache();
     if (!cache) throw new Error("No copied student is available. Copy from CRM again before attaching documents.");
-    if (cache.copiedAt !== scannedCopiedAt) throw new Error("A different student was copied. Scan the page again.");
+    const copyId = scannedCopyId;
+    if (cache.copyId !== copyId) throw new Error("A different student was copied. Scan the page again.");
     const crmDocument = cache.documents.find((item) => item.key === row.chosenKey());
     if (!crmDocument) throw new Error("This document is no longer available. Copy from CRM again.");
     const file = await fetchDocument(crmDocument);
-    const response = await frame.request({ action: "attachDocument", key: upload.key, file });
+    const response = await frame.request({ action: "attachDocument", copyId, key: upload.key, file });
     if (!response || response.error) throw new Error((response && response.error) || FRAME_NO_RESPONSE);
     row.attached = true;
     // The worker keeps which fields each document went to, so the badges survive closing the popup.
-    const recorded = await runtimeMessage({ action: "recordAttachedDocument", key: crmDocument.key, label: upload.label });
+    const recorded = await runtimeMessage({ action: "recordAttachedDocument", copyId, key: crmDocument.key, label: upload.label });
     cache = recorded.cache || null;
     renderCache();
     uploadPickers.forEach((item) => item.refreshBadges());
+    if (recorded.copyChanged) {
+      const text = `Attached ${response.name}, but the copied student was then replaced, cleared or expired. Check the file belongs to this application.`;
+      setUploadStatus(status, "failed", text);
+      setStatus("warning", text);
+      return;
+    }
     setUploadStatus(status, "done", `Attached ${response.name}. Check the portal accepted it.`);
   } catch (error) {
     const message = error.message || String(error);
@@ -1384,7 +1391,7 @@ async function scanUploads() {
       }
       return;
     }
-    scannedCopiedAt = cache.copiedAt;
+    scannedCopyId = cache.copyId;
     generalPicker = createPicker({
       label: "any upload field",
       placeholder: "Choose a document for any field",

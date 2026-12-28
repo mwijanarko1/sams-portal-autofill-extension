@@ -2052,6 +2052,15 @@ function waitMs(ms) {
 }
 
 /**
+ * Wait, then ask whether this fill's Copy still holds. Every wait that can be followed by a page
+ * write goes through here, so `guard.cancelled` is current for the writes that follow it.
+ */
+async function fillWait(ms, guard) {
+  await waitMs(ms);
+  return guard ? guard.check() : true;
+}
+
+/**
  * Set the value of a form element.
  * Dispatches input and change events so JS frameworks react.
  *
@@ -2064,7 +2073,7 @@ function waitMs(ms) {
  *
  * @param {Element} el
  * @param {string} value
- * @param {{label?:string,name?:string,id?:string,crmKey?:string}} [meta]
+ * @param {{label?:string,name?:string,id?:string,crmKey?:string,guard?:{cancelled:boolean,check:function():Promise<boolean>}}} [meta]
  * @returns {Promise<boolean>} true if value was set / option selected
  */
 var SPLIT_MONTHS = ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"];
@@ -2121,12 +2130,28 @@ function splitDateSelect(selector) {
   return document.querySelector(selector);
 }
 
+/** True while a split-date select still rests on its empty or prompt option. */
+function splitDatePlaceholder(select) {
+  var current = select.options[select.selectedIndex];
+  return !select.value || (select.selectedIndex === 0 &&
+    /^(month|year|day|select\b.*|choose\b.*|-+|)$/i.test(String(current && current.textContent || "").trim()));
+}
+
+/** Report a mapped control that already holds a value, once per control, unless this pass filled it. */
+function noteExistingControl(skippedExisting, filled, row) {
+  // Two keys can share one control (an end date and its graduation-year fallback).
+  var same = function (other) { return row.fieldName ? other.fieldName === row.fieldName : other.name === row.name; };
+  if (!filled.some(same) && !skippedExisting.some(same)) {
+    skippedExisting.push(Object.assign(row, { reason: "Field already has a value" }));
+  }
+}
+
 /**
  * Fill day / month / year selects declared by the portal for this page.
  * Generic matching never touches these selects (portals block them), because ids such as
  * Greenwich #bday_* mean date of birth on one page and employment start on another.
  */
-function fillSplitDates(fieldMap, filled, blockedKeys) {
+function fillSplitDates(fieldMap, filled, skippedExisting, blockedKeys) {
   var specs = (ACTIVE_PORTAL && ACTIVE_PORTAL.splitDates) || [];
   var here = location.pathname + location.search;
   // All parts or nothing is opt-in per portal (atomicSplitDates). Portals without the flag
@@ -2174,6 +2199,24 @@ function fillSplitDates(fieldMap, filled, blockedKeys) {
     var resolved = [];
     var abandoned = false;
     var entries = [["day", parts.d], ["month", parts.m], ["year", parts.y]];
+    // A page reached by saving the previous one keeps that save's address, so the form it posts to
+    // says which screen this is.
+    var onThisScreen = function (select) {
+      return spec.anyPage || onPage || Boolean(spec.form && select.form && new RegExp(spec.form).test(select.form.action));
+    };
+    // Parts already chosen are reported before any conflict or all-or-nothing rule leaves the group.
+    entries.forEach(function (entry) {
+      var selector = spec[entry[0]];
+      var select = selector && entry[1] ? splitDateSelect(selector) : null;
+      if (!select || select.tagName !== "SELECT" || select.disabled) return;
+      if (!isShown(select) && !shownChosenContainer(select)) return;
+      if (!insideAllowedContainer(select) || !onThisScreen(select) || splitDatePlaceholder(select)) return;
+      var chosen = select.options[select.selectedIndex];
+      noteExistingControl(skippedExisting, filled, {
+        name: spec.key, fieldName: select.id || select.name || "", fieldLabel: entry[0],
+        existingValue: truncate(String((chosen && chosen.textContent) || select.value).trim(), 30),
+      });
+    });
     // Opt-in portals only (`splitDateConflictGuard`): a split-date group never mixes
     // a copied part with a conflicting part already on the page — any populated
     // component that disagrees with the copied component (or that the copied date
@@ -2192,11 +2235,8 @@ function fillSplitDates(fieldMap, filled, blockedKeys) {
         if (!gSelect || gSelect.tagName !== "SELECT") continue;
         if (!insideAllowedContainer(gSelect)) continue;
         if (spec.visibleOnly && !isShown(gSelect)) continue;
-        if (!spec.anyPage && !onPage && !(spec.form && gSelect.form && new RegExp(spec.form).test(gSelect.form.action))) continue;
-        var gCurrent = gSelect.options[gSelect.selectedIndex];
-        var gPlaceholder = !gSelect.value || (gSelect.selectedIndex === 0 &&
-          /^(month|year|day|select\b.*|choose\b.*|-+|)$/i.test(String(gCurrent && gCurrent.textContent || "").trim()));
-        if (gPlaceholder) continue;
+        if (!onThisScreen(gSelect)) continue;
+        if (splitDatePlaceholder(gSelect)) continue;
         if (!entries[g][1] || !splitDateSelectedMatches(gSelect, entries[g][1], entries[g][0])) groupConflict = true;
       }
       if (groupConflict) return;
@@ -2212,13 +2252,8 @@ function fillSplitDates(fieldMap, filled, blockedKeys) {
       // A spec flagged visibleOnly leaves a select of a branch the page has not revealed.
       if (spec.visibleOnly && !isShown(select)) { fail(); continue; }
       if (!insideAllowedContainer(select)) { fail(); continue; }
-      // A page reached by saving the previous one keeps that save's address, so the form it posts to
-      // says which screen this is.
-      if (!spec.anyPage && !onPage && !(spec.form && select.form && new RegExp(spec.form).test(select.form.action))) { fail(); continue; }
-      var current = select.options[select.selectedIndex];
-      var placeholder = !select.value || (select.selectedIndex === 0 &&
-        /^(month|year|day|select\b.*|choose\b.*|-+|)$/i.test(String(current && current.textContent || "").trim()));
-      if (!placeholder) { fail(); continue; }
+      if (!onThisScreen(select)) { fail(); continue; }
+      if (!splitDatePlaceholder(select)) { fail(); continue; }
       var option = splitDateOption(select, entry[1], entry[0]);
       if (!option) { fail(); continue; }
       resolved.push({ select: select, option: option, part: entry[0], value: entry[1] });
@@ -2754,7 +2789,7 @@ async function setElementValue(el, value, meta) {
         el.focus();
         el.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
       } catch (e3) { /* ignore */ }
-      var picked = await pickLightningComboboxOption(el, value, meta && meta.crmKey);
+      var picked = await pickLightningComboboxOption(el, value, meta && meta.crmKey, meta && meta.guard);
       // Honest success: combobox only counts if a real option was selected
       if (!picked) {
         el.dispatchEvent(new Event("blur", { bubbles: true }));
@@ -3569,7 +3604,7 @@ function getScopedComboboxOptions(inputEl) {
  * @param {string} [crmKey]
  * @returns {Promise<boolean>}
  */
-async function pickLightningComboboxOption(inputEl, value, crmKey) {
+async function pickLightningComboboxOption(inputEl, value, crmKey, guard) {
   var candidates = expandComboboxCandidates(crmKey || "", value);
   if (!candidates.length) return false;
 
@@ -3602,7 +3637,7 @@ async function pickLightningComboboxOption(inputEl, value, crmKey) {
   for (var attempt = 0; attempt < attempts; attempt++) {
     options = getScopedComboboxOptions(inputEl);
     if (options.length > 0) break;
-    await waitMs(40 + attempt * 35);
+    if (!(await fillWait(40 + attempt * 35, guard))) return false;
     try {
       inputEl.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
     } catch (e1) { /* ignore */ }
@@ -4160,9 +4195,9 @@ var DERIVED_KEYS = {
     if (resolveCountry(map.visaCountry, false) === "United Kingdom") return "Yes";
     return crmYesNo(map.hasVisaHistory) === "no" ? "No" : "";
   },
+  // Yes only. The CRM holds one nationality, so it cannot prove that there is no British one.
   ukNational: function (map) {
-    var country = resolveCountry(map.nationality, true);
-    return country ? (country === "United Kingdom" ? "Yes" : "No") : "";
+    return resolveCountry(map.nationality, true) === "United Kingdom" ? "Yes" : "";
   },
   referenceFirstName: function (map) {
     var parts = crmText(map.referenceName).split(/\s+/).filter(Boolean);
@@ -4566,7 +4601,7 @@ function splitAddressLines(fieldMap, mapped) {
  * code changed, and the widget display shows that exact item non-empty. Anything else
  * restores the hidden value and leaves the control for staff. Portals without specs skip.
  */
-async function fillCustomDropdowns(fieldMap, filled, blockedRecordKeys) {
+async function fillCustomDropdowns(fieldMap, filled, skippedExisting, blockedRecordKeys, guard) {
   var specs = (ACTIVE_PORTAL && ACTIVE_PORTAL.customDropdowns) || [];
   for (var s = 0; s < specs.length; s++) {
     var spec = specs[s];
@@ -4587,7 +4622,6 @@ async function fillCustomDropdowns(fieldMap, filled, blockedRecordKeys) {
       if (!gateOn) continue;
     }
     var before = hidden.value || "";
-    if (String(before).trim()) continue;
     var widget = null;
     try {
       widget = hidden.closest(".ui.dropdown, .dropdown, [class*='dropdown']");
@@ -4597,6 +4631,14 @@ async function fillCustomDropdowns(fieldMap, filled, blockedRecordKeys) {
     var widgetRect = widget.getBoundingClientRect();
     if (!widgetRect.width || !widgetRect.height) continue;
     if (portalBlocks(widget)) continue;
+    if (String(before).trim()) {
+      var shownNow = widget.querySelector(".text");
+      noteExistingControl(skippedExisting, filled, {
+        name: crmKey, fieldName: hidden.name || hidden.id || "", fieldLabel: spec.label || crmKey,
+        existingValue: truncate((shownNow && shownNow.textContent.replace(/\s+/g, " ").trim()) || String(before).trim(), 30),
+      });
+      continue;
+    }
 
     var candidates = expandComboboxCandidates(crmKey, value);
     if (!mappedOptions && candidates.indexOf(value) === -1) candidates.unshift(value);
@@ -4623,11 +4665,16 @@ async function fillCustomDropdowns(fieldMap, filled, blockedRecordKeys) {
         .filter(function (el) { return !isNothing(el); });
     };
 
+    if (guard?.cancelled) return;
     if (!safeClick(widget)) continue;
     var items = [];
     for (var attempt = 0; attempt < 10 && !items.length; attempt++) {
-      await waitMs(150 + attempt * 80);
+      if (!(await fillWait(150 + attempt * 80, guard))) break;
       items = readItems();
+    }
+    if (guard?.cancelled) {
+      safeClick(widget);
+      return;
     }
     if (!items.length) {
       safeClick(widget);
@@ -4670,7 +4717,7 @@ async function fillCustomDropdowns(fieldMap, filled, blockedRecordKeys) {
       safeClick(widget);
       continue;
     }
-    await waitMs(350);
+    await fillWait(350, guard);
 
     var display = widget.querySelector(".text");
     var displayText = display ? (display.textContent || "").replace(/\s+/g, " ").trim() : "";
@@ -4819,7 +4866,8 @@ function collectCountryAgreementBlockedKeys(fieldMap) {
  * from a different record. A block holding any value the current CRM record does not match
  * (or a value where the CRM record has none) is left whole, so a second Copy for another
  * applicant can never mix two records into one block. A block whose existing values all match
- * the CRM record may still take its empty fields.
+ * the CRM record may still take its empty fields. A group may name a `fallbacks` key to compare
+ * against when the record lacks a key, and `blocks` to hold back those keys instead of its own.
  */
 function collectBlockedRecordKeys(fieldMap) {
   var blocked = new Set();
@@ -4896,6 +4944,8 @@ function collectBlockedRecordKeys(fieldMap) {
     keys.forEach(function (key) {
       var spec = selectors[key];
       var candidate = String(fieldMap[key] || "").trim();
+      var fallback = group.fallbacks && group.fallbacks[key];
+      if (!candidate && fallback) candidate = String(fieldMap[fallback] || "").trim();
       if (Array.isArray(spec)) {
         spec.forEach(function (selector) { checkWhole(selector, candidate); });
       } else if (spec && typeof spec === "object") {
@@ -4904,7 +4954,7 @@ function collectBlockedRecordKeys(fieldMap) {
         checkWhole(spec, candidate);
       }
     });
-    if (mixed) keys.forEach(function (key) { blocked.add(key); });
+    if (mixed) (group.blocks || keys).forEach(function (key) { blocked.add(key); });
   });
   return blocked;
 }
@@ -5245,26 +5295,72 @@ function multiFillDateAgrees(existing, copied, existingFormat) {
   return Boolean(a.y === b.y && a.m === b.m && a.d && b.d && a.d === b.d);
 }
 
-async function waitForRebuiltControls(entries) {
+function rebuiltControlGroups(entries) {
   // Entries may be CSS selectors or CRM keys (LSBU declares rebuiltBy by key):
   // resolve keys through the active portal's overrides and split-date specs.
-  var selectorList = [];
-  var entryGroups = [];
-  var pushSelector = function (selector) { if (selector && selectorList.indexOf(selector) < 0) selectorList.push(selector); };
-  (entries || []).forEach(function (entry) {
-    if (!entry) return;
+  return entries.filter(Boolean).map(function (entry) {
+    if (/^[#.\[]/.test(entry) || /[\s>+~:\[]/.test(entry)) return [entry];
     var group = [];
     var pushGroup = function (selector) { if (selector && group.indexOf(selector) < 0) group.push(selector); };
-    if (/^[#.\[]/.test(entry) || /[\s>+~:\[]/.test(entry)) { pushSelector(entry); pushGroup(entry); entryGroups.push(group); return; }
     var overrides = (ACTIVE_PORTAL && ACTIVE_PORTAL.selectorOverrides) || {};
-    [].concat(overrides[entry] || []).forEach(function (sel) { pushSelector(sel); pushGroup(sel); });
+    [].concat(overrides[entry] || []).forEach(pushGroup);
     ((ACTIVE_PORTAL && ACTIVE_PORTAL.splitDates) || []).forEach(function (spec) {
       if (spec.key !== entry) return;
-      ["day", "month", "year"].forEach(function (part) { pushSelector(spec[part]); pushGroup(spec[part]); });
+      ["day", "month", "year"].forEach(function (part) { pushGroup(spec[part]); });
     });
-    entryGroups.push(group);
+    return group;
   });
-  if (!selectorList.length) { await waitMs(300); return false; }
+}
+
+function rebuiltControlStates(selector, includeHidden) {
+  var elements = [];
+  var controls;
+  try { controls = document.querySelectorAll(selector); } catch (error) { return elements; }
+  controls.forEach(function (el) {
+    if (!includeHidden && !isShown(el)) return;
+    if (el.tagName !== "SELECT") {
+      elements.push({ node: el, isSelect: false, signature: "text:" + String(el.value || "") });
+      return;
+    }
+    var hash = 5381;
+    var firstRealIndex = -1;
+    for (var oi = 0; oi < el.options.length; oi++) {
+      var option = el.options[oi];
+      var text = String(option.textContent || "");
+      if (firstRealIndex < 0 && option.value && !/^(select|choose|please)/i.test(text.trim())) firstRealIndex = oi;
+      var piece = text + "=" + String(option.value || "") + "|";
+      for (var ci = 0; ci < piece.length; ci++) hash = ((hash * 33) ^ piece.charCodeAt(ci)) >>> 0;
+    }
+    var only = el.options.length === 1 && el.options[0];
+    var placeholderOnly = only && (!only.value || /^(select|choose|please|month|day|year|-+)$/i.test(String(only.textContent || "").trim()));
+    var selected = el.options[el.selectedIndex];
+    var selectedText = selected ? String(selected.textContent || "").trim() : "";
+    var selectedPlaceholder = el.selectedIndex === 0 && (!selectedText || /^(select|choose|please|month|day|year|-+)$/i.test(selectedText));
+    elements.push({
+      node: el,
+      isSelect: true,
+      disabled: el.disabled,
+      total: el.options.length,
+      placeholderOnly: placeholderOnly,
+      signature: String(hash) + ":" + el.options.length,
+      selectedIndex: el.selectedIndex,
+      selectedValue: String(el.value || ""),
+      selectedPlaceholder: selectedPlaceholder,
+      firstRealIndex: firstRealIndex,
+    });
+  });
+  return elements;
+}
+
+async function waitForRebuiltControls(entries, beforeWrites, guard) {
+  var entryGroups = rebuiltControlGroups(entries);
+  var selectorList = Array.from(new Set(entryGroups.flat()));
+  if (!selectorList.length) { await fillWait(300, guard); return false; }
+  var priorControl = function (selector, control, count) {
+    var previous = beforeWrites.get(selector) || [];
+    return previous.find(function (item) { return item.node === control.node; })
+      || (previous.length === 1 && count === 1 ? previous[0] : null);
+  };
   // A rebuilt-by control (the LSBU English score list) repopulates by AJAX after
   // a revealing answer: poll each visible list's option count until it settles
   // instead of rescanning once at a fixed delay, which can land mid-rebuild on an
@@ -5272,12 +5368,6 @@ async function waitForRebuiltControls(entries) {
   // A placeholder-only list (one option) never counts as settled. Capped so a
   // control that never repopulates cannot stall the fill.
   var deadline = Date.now() + 5000;
-  var initialSignatures = null;
-  var initialSelected = {};
-  var initialSelectedValue = {};
-  var initialFirstReal = {};
-  var initialVisible = {};
-  var initialHasEmpty = {};
   var baselineElements = {};
   var elementIds = new WeakMap();
   var nextElementId = 1;
@@ -5287,87 +5377,29 @@ async function waitForRebuiltControls(entries) {
     return selector + "#" + elementIds.get(node);
   };
   var elemState = {};
-  var baselineVisible = {};
-  var pollStart = 0;
-  var lastSignatures = {};
-  var stablePolls = {};
-  var sawTransition = {};
-  var sawEmpty = {};
-  var countFor = function (selector) {
-    var total = 0;
-    var visible = false;
-    var visibleCount = 0;
-    var emptyCount = 0;
-    var selectedIndex = -1;
-    var selectedValue = "";
-    var firstRealIndex = -1;
-    var hash = 5381;
-    var elements = [];
-    var els = [];
-    try { els = Array.prototype.slice.call(document.querySelectorAll(selector)); } catch (error) { /* invalid selector */ }
-    els.forEach(function (el) {
-      if (!isShown(el)) return;
-      if (el.tagName !== "SELECT") {
-        visible = true;
-        elements.push({ node: el, isSelect: false, disabled: false, total: 2, signature: "text:" + String(el.value || ""), selectedIndex: -1, selectedValue: "", firstRealIndex: -1 });
-        return;
-      }
-      if (!visible) {
-        selectedIndex = el.selectedIndex;
-        selectedValue = String(el.value || "");
-      }
-      visible = true;
-      visibleCount++;
-      if (el.options.length === 0) emptyCount++;
-      total += el.options.length;
-      var elHash = 5381;
-      var elFirstReal = -1;
-      for (var oi = 0; oi < el.options.length; oi++) {
-        var fo = el.options[oi];
-        if (elFirstReal < 0 && fo.value && !/^(select|choose|please)/i.test(String(fo.textContent || "").trim())) elFirstReal = oi;
-        var piece = String(fo.textContent || "") + "=" + String(fo.value || "") + "|";
-        for (var ci = 0; ci < piece.length; ci++) { hash = ((hash * 33) ^ piece.charCodeAt(ci)) >>> 0; elHash = ((elHash * 33) ^ piece.charCodeAt(ci)) >>> 0; }
-      }
-      if (firstRealIndex < 0) firstRealIndex = elFirstReal;
-      var placeholderOnly = el.options.length === 1 && (!el.options[0].value || /^(select|choose|please|month|day|year|-+)$/i.test(String(el.options[0].textContent || "").trim()));
-      elements.push({ node: el, isSelect: true, disabled: Boolean(el.disabled), total: el.options.length, placeholderOnly: placeholderOnly, signature: String(elHash) + ":" + el.options.length, selectedIndex: el.selectedIndex, selectedValue: String(el.value || ""), firstRealIndex: elFirstReal });
-    });
-    return { total: total, visible: visible, hasEmpty: visibleCount > 0 && emptyCount === visibleCount, signature: String(hash) + ":" + total, selectedIndex: selectedIndex, selectedValue: selectedValue, firstRealIndex: firstRealIndex, elements: elements };
-  };
   // Baseline before any wait: a rebuild (or staff selection) in the first 250ms
   // still counts as a transition/touch from here, not as the resting state.
-  initialSignatures = {};
-  pollStart = Date.now();
   selectorList.forEach(function (selector) {
-    var initial = countFor(selector);
-    initialSignatures[selector] = initial.signature;
-    initialSelected[selector] = initial.selectedIndex;
-    initialSelectedValue[selector] = initial.selectedValue;
-    initialFirstReal[selector] = initial.firstRealIndex;
-    initialVisible[selector] = initial.visible;
-    initialHasEmpty[selector] = initial.hasEmpty;
-    if (initial.hasEmpty) sawEmpty[selector] = true;
-    baselineVisible[selector] = initial.visible;
-    initial.elements.forEach(function (el, idx) {
+    rebuiltControlStates(selector).forEach(function (el) {
       var key = elementKey(selector, el.node);
       baselineElements[key] = el;
       elemState[key] = { lastSignature: "", stable: 0, sawEmpty: el.total === 0 };
     });
   });
   while (Date.now() < deadline) {
-    await waitMs(250);
+    if (!(await fillWait(250, guard))) return false;
     var anyPresent = false;
     var staffTouched = false;
-    var countedList = selectorList.map(function (selector) { return countFor(selector); });
+    var countedList = selectorList.map(function (selector) { return rebuiltControlStates(selector); });
     var selectorSettled = {};
     selectorList.forEach(function (selector, selectorIndex) {
       var counted = countedList[selectorIndex];
-      if (!counted.elements.length) {
+      if (!counted.length) {
         selectorSettled[selector] = false;
         return;
       }
       var selStable = true;
-      counted.elements.forEach(function (el, idx) {
+      counted.forEach(function (el) {
         var key = elementKey(selector, el.node);
         if (!baselineElements[key]) {
           baselineElements[key] = el;
@@ -5377,6 +5409,8 @@ async function waitForRebuiltControls(entries) {
         }
         var base = baselineElements[key];
         var state = elemState[key];
+        var before = priorControl(selector, el, counted.length);
+        var changed = before && before.signature !== el.signature;
         // A selection beyond the resting first-real option appearing/changing during
         // polling is a staff touch (or the rebuild resetting it): withhold rebuilt
         // status so the follow-up respects it whole. Transitions from no selection
@@ -5384,20 +5418,20 @@ async function waitForRebuiltControls(entries) {
         // the list, not a touch; a staff pick of that same resting option during
         // polling is indistinguishable from untouched and remains a documented residual.
         if (el.isSelect && el.disabled) { selStable = false; return; }
-        if (el.isSelect && el.selectedIndex > el.firstRealIndex && el.selectedIndex !== base.selectedIndex) staffTouched = true;
+        if (el.isSelect && el.selectedIndex > el.firstRealIndex &&
+          (el.selectedValue !== base.selectedValue || (changed && el.selectedValue !== before.selectedValue))) staffTouched = true;
         if (el.isSelect && el.total === 0) { state.sawEmpty = true; state.lastSignature = ""; state.stable = 0; selStable = false; return; }
         if (el.isSelect && el.total <= 1) { if (el.placeholderOnly) state.sawEmpty = true; state.lastSignature = ""; state.stable = 0; selStable = false; return; }
         anyPresent = true;
         if (state.lastSignature === el.signature) state.stable++;
         else { state.lastSignature = el.signature; state.stable = 0; }
-        // Settling requires an observed empty phase for selects (the rebuild
-        // emptied the list); text alternates settle on signature stability alone.
-        // A synchronous rebuild finished before the baseline never settles.
-        var transitionOk = el.isSelect ? state.sawEmpty : true;
+        // A changed option list also proves a rebuild that finished between polls.
+        // Text alternates settle on stability alone.
+        var transitionOk = !el.isSelect || state.sawEmpty || changed;
         if (!transitionOk || state.stable < 1) selStable = false;
       });
       var baseCount = Object.keys(baselineElements).filter(function (k) { return k.indexOf(selector + "#") === 0; }).length;
-      if (counted.elements.length < baseCount) selStable = false;
+      if (counted.length < baseCount) selStable = false;
       selectorSettled[selector] = selStable;
     });
     // Settled means every rebuilt ENTRY settled via at least one of its selectors:
@@ -5408,16 +5442,15 @@ async function waitForRebuiltControls(entries) {
     });
     if (staffTouched) return false;
     if (anyPresent && entriesSettled) {
-      // A selection already present at baseline and still selected (same value,
-      // any index) after settling is a preserved portal/staff answer, not an
-      // untouched default: withhold rebuilt status so it is respected. A
-      // baseline-empty element (synchronously cleared at dispatch) with any
-      // selection now present is likewise treated as preserved.
-      var preserved = selectorList.some(function (selector) {
-        var counted = countFor(selector);
-        return counted.elements.some(function (el, idx) {
+      // Preserve an answer that survived the rebuild. If the options had already
+      // changed when polling started, use the selection from before the write.
+      var preserved = selectorList.some(function (selector, index) {
+        var counted = countedList[index];
+        return counted.some(function (el) {
+          var before = priorControl(selector, el, counted.length);
           var base = baselineElements[elementKey(selector, el.node)];
-          if (!base || !el.isSelect || !el.selectedValue) return false;
+          if (before && before.signature !== base?.signature) base = before;
+          if (!base || !el.isSelect || !el.selectedValue || el.selectedPlaceholder) return false;
           return base.total === 0 || el.selectedValue === base.selectedValue;
         });
       });
@@ -5434,16 +5467,26 @@ async function waitForRebuiltControls(entries) {
  * @param {Array} fields - detected form fields (from scanFormFields)
  * @param {number|boolean} [followUp] - internal: how many rescan passes after a revealing answer came before
  * @param {string[]} [rebuilt] - internal: CRM keys whose controls the page rebuilt in the last pass
+ * @param {{cancelled:boolean,check:function():Promise<boolean>}} [guard] - stops further writes once the fill's Copy is gone
  * @returns {Promise<{filled:Array, skippedEmpty:Array, skippedExisting:Array, skippedSelect:Array, unmatched:string[]}>}
  */
-async function autofillPage(fieldMap, fields, followUp, rebuilt) {
+async function autofillPage(fieldMap, fields, followUp, rebuilt, guard) {
   refreshActivePortal();
   var depth = Number(followUp) || 0;
   rebuilt = rebuilt || [];
-  if (!ACTIVE_PORTAL) return autofillGeneric(fieldMap, fields);
+  if (!ACTIVE_PORTAL) return autofillGeneric(fieldMap, fields, guard);
   // The follow-up pass reads the same CRM map, so same-address answers never see a split line.
   var crmMap = fieldMap;
   fieldMap = withDerivedKeys(fieldMap);
+  var beforeRebuilds = new Map();
+  if (depth < 3 && ACTIVE_PORTAL.rebuiltBy) {
+    var rebuildTargets = Object.keys(ACTIVE_PORTAL.rebuiltBy)
+      .filter(function (key) { return crmText(fieldMap[key]); })
+      .flatMap(function (key) { return ACTIVE_PORTAL.rebuiltBy[key]; });
+    new Set(rebuiltControlGroups(rebuildTargets).flat()).forEach(function (selector) {
+      beforeRebuilds.set(selector, rebuiltControlStates(selector, true));
+    });
+  }
   var blockedRecordKeys = collectBlockedRecordKeys(fieldMap);
   var conflictBlockedKeys = collectConflictBlockedKeys(fieldMap, rebuilt);
   var modalCountryBlocked = modalCountryBlockedKeys(fieldMap);
@@ -5528,6 +5571,7 @@ async function autofillPage(fieldMap, fields, followUp, rebuilt) {
     });
   }
   for (var e = 0; e < entries.length; e++) {
+    if (guard?.cancelled) break;
     var crmKey = entries[e][0];
     var value = entries[e][1];
 
@@ -5732,6 +5776,7 @@ async function autofillPage(fieldMap, fields, followUp, rebuilt) {
     }
 
     for (var r = 0; r < ranked.length; r++) {
+      if (guard?.cancelled) break;
       var cand = ranked[r];
       var bestField = cand.field;
       var bestScore = cand.score;
@@ -5827,7 +5872,9 @@ async function autofillPage(fieldMap, fields, followUp, rebuilt) {
         name: bestField.name,
         id: bestField.id,
         crmKey: crmKey,
+        guard: guard,
       });
+      if (!success && guard?.cancelled) break;
       if (success) {
         usedElements.add(bestField.element);
         // Mark whole radio group used so Yes+No don't double-claim CRM keys
@@ -5868,19 +5915,10 @@ async function autofillPage(fieldMap, fields, followUp, rebuilt) {
       }
     }
 
-    if (!didFill && !notedExisting && skippedSelect.every(function (s) { return s.name !== crmKey; })) {
+    if (!didFill && !notedExisting && !guard?.cancelled && skippedSelect.every(function (s) { return s.name !== crmKey; })) {
       unmatched.push(crmKey);
     }
   }
-
-  // Combine all skipped for backward compatibility
-  var skippedAll = [].concat(
-    skippedEmpty.map(function (s) { return { name: s.name, reason: s.reason }; }),
-    skippedExisting.map(function (s) {
-      return { name: s.name, reason: s.reason, existingValue: s.existingValue };
-    }),
-    skippedSelect.map(function (s) { return { name: s.name, reason: s.reason }; })
-  );
 
   var noCrmValue = [];
   var manualReview = [];
@@ -5931,7 +5969,7 @@ async function autofillPage(fieldMap, fields, followUp, rebuilt) {
     }
   }
 
-  await fillCustomDropdowns(fieldMap, filled, blockedRecordKeys);
+  await fillCustomDropdowns(fieldMap, filled, skippedExisting, blockedRecordKeys, guard);
 
   var blockedSplitKeys = new Set();
   blockedRecordKeys.forEach(function (key) { blockedSplitKeys.add(key); });
@@ -5951,7 +5989,21 @@ async function autofillPage(fieldMap, fields, followUp, rebuilt) {
       (ACTIVE_PORTAL.rebuiltBy[k] || []).forEach(function (target) { blockedSplitKeys.add(target); });
     });
   }
-  fillSplitDates(fieldMap, filled, blockedSplitKeys);
+  if (!guard?.cancelled) fillSplitDates(fieldMap, filled, skippedExisting, blockedSplitKeys);
+
+  // A key whose widget or date part already holds a value was matched on this page.
+  unmatched = unmatched.filter(function (key) {
+    return !skippedExisting.some(function (row) { return row.name === key; });
+  });
+
+  // Combine all skipped for backward compatibility
+  var skippedAll = [].concat(
+    skippedEmpty.map(function (s) { return { name: s.name, reason: s.reason }; }),
+    skippedExisting.map(function (s) {
+      return { name: s.name, reason: s.reason, existingValue: s.existingValue };
+    }),
+    skippedSelect.map(function (s) { return { name: s.name, reason: s.reason }; })
+  );
 
   var result = {
     mapping: ACTIVE_PORTAL.name,
@@ -5968,17 +6020,18 @@ async function autofillPage(fieldMap, fields, followUp, rebuilt) {
   // An answer the portal may answer by revealing more controls (a correspondence address)
   // gets follow-up passes (up to three) over the rescanned page, so chained reveals fill in this click.
   var reveals = ACTIVE_PORTAL.revealingKeys || [];
-  if (depth < 3 && filled.some(function (row) { return reveals.indexOf(row.name) >= 0; })) {
+  if (depth < 3 && !guard?.cancelled && filled.some(function (row) { return reveals.indexOf(row.name) >= 0; })) {
     try {
       var rebuiltNext = [];
       filled.forEach(function (row) { rebuiltNext = rebuiltNext.concat((ACTIVE_PORTAL.rebuiltBy || {})[row.name] || []); });
       // Only readiness-confirmed rebuilds may treat a populated select as empty in
       // the follow-up; an unsettled list keeps its existing values respected.
       var rebuiltSettled;
-      if (rebuiltNext.length) rebuiltSettled = await waitForRebuiltControls(rebuiltNext);
+      if (rebuiltNext.length) rebuiltSettled = await waitForRebuiltControls(rebuiltNext, beforeRebuilds, guard);
       else if (rebuilt.indexOf("__unsettled__") >= 0) rebuiltSettled = false;
-      else { await waitMs(300); rebuiltSettled = true; }
-      var next = await autofillPage(crmMap, scanFormFields({ mode: "fill" }), depth + 1, rebuiltSettled ? rebuiltNext : ["__unsettled__"]);
+      else { await fillWait(300, guard); rebuiltSettled = true; }
+      if (guard?.cancelled) return result;
+      var next = await autofillPage(crmMap, scanFormFields({ mode: "fill" }), depth + 1, rebuiltSettled ? rebuiltNext : ["__unsettled__"], guard);
       var wasFilled = function (row) { return filled.some(function (done) { return done.name === row.name; }); };
       next.filled = filled.concat(next.filled);
       next.skippedExisting = next.skippedExisting.filter(function (row) { return !wasFilled(row); });
@@ -6335,15 +6388,16 @@ function genericAddressKey(el, key, label) {
   return Array.from(titles).some(function (title) { return genericAddressKind(title.textContent); }) ? "" : key;
 }
 
-/** How many live fillable controls currently classify as this CRM key. */
-function countLiveGenericKey(key) {
-  if (!key) return 0;
-  var live = scanFormFields({ mode: "fill" });
-  var count = 0;
-  for (var i = 0; i < live.length; i++) {
-    if (genericFieldKey(liveFieldMeta(live[i].element)) === key) count++;
-  }
-  return count;
+/** Count matching live controls without building the full scan descriptors. */
+function countLiveGenericKeys() {
+  refreshActivePortal();
+  var counts = new Map();
+  querySelectorAllDeep(FIELD_SELECTORS).forEach(function (el) {
+    if (!isFillable(el)) return;
+    var key = genericFieldKey(liveFieldMeta(el));
+    if (key) counts.set(key, (counts.get(key) || 0) + 1);
+  });
+  return counts;
 }
 
 /** A value every matching control may take: one phone number answers both a Telephone and a Mobile field. */
@@ -6502,7 +6556,7 @@ function applyGenericSelectOption(el, opt) {
  * it; when several controls ask for the same key, all of them stay manual. Classification,
  * fillability and uniqueness are recomputed from live metadata immediately before each write.
  */
-async function autofillGeneric(crmMap, fields) {
+async function autofillGeneric(crmMap, fields, guard) {
   var crmKeys = Object.keys(crmMap);
   var report = { mapping: null, filled: [], skippedExisting: [], noCrmValue: [], manualReview: [], unmatched: [] };
   var matched = new Set();
@@ -6514,52 +6568,59 @@ async function autofillGeneric(crmMap, fields) {
 
   /** One exact-match pass over these controls. */
   async function pass(fields) {
-  for (var i = 0; i < fields.length; i++) {
-    var el = fields[i].element;
-    if (!el || el.isConnected === false) continue;
-    seen.add(el);
-    var field = liveFieldMeta(el);
-    var item = {
-      fieldName: field.name || field.id || "",
-      fieldLabel: field.label || "Unlabelled field",
-      type: (field.type || field.tagName || "").toLowerCase(),
-      required: !!field.required,
-    };
-    if (item.type === "radio") {
-      var group = field.name ? "radio:" + field.name : el;
-      if (reviewedGroups.has(group)) continue;
-      reviewedGroups.add(group);
-      var checked = field.name
-        ? fields.some(function (other) { return other.type === "radio" && other.name === field.name && other.element.checked; })
-        : el.checked;
-      if (!checked) { report.manualReview.push(item); manualEls.push({ item: item, el: el }); }
-      continue;
+    var counts = null;
+    for (var i = 0; i < fields.length; i++) {
+      if (guard?.cancelled) return;
+      var el = fields[i].element;
+      if (!el || el.isConnected === false) continue;
+      seen.add(el);
+      var field = liveFieldMeta(el);
+      var item = {
+        fieldName: field.name || field.id || "",
+        fieldLabel: field.label || "Unlabelled field",
+        type: field.type,
+        required: field.required,
+      };
+      if (item.type === "radio") {
+        var group = field.name ? "radio:" + field.name : el;
+        if (reviewedGroups.has(group)) continue;
+        reviewedGroups.add(group);
+        var checked = field.name
+          ? fields.some(function (other) { return other.type === "radio" && other.name === field.name && other.element.checked; })
+          : el.checked;
+        if (!checked) { report.manualReview.push(item); manualEls.push({ item: item, el: el }); }
+        continue;
+      }
+      var existing = genericExistingValue(el);
+      var key = genericFieldKey(field);
+      if (key && !genericKeyRepeatable(key)) {
+        if (writtenKeys.has(key)) key = "";
+        else {
+          if (!counts) counts = countLiveGenericKeys();
+          if (counts.get(key) !== 1) key = "";
+        }
+      }
+      var value = key ? genericCrmValue(fieldMap, key) : "";
+      if (key) matched.add(key);
+      if (existing) {
+        if (value) report.skippedExisting.push(Object.assign({ name: key, existingValue: truncate(existing, 30), reason: "Field already has a value" }, item));
+        continue;
+      }
+      if (value && isFillable(el)) {
+        // A write can synchronously reveal controls or yield to a portal update.
+        // Reuse counts only while reading the same live DOM.
+        counts = null;
+        if (await setElementValue(el, value, { label: field.label, name: field.name, id: field.id, crmKey: key, guard: guard })) {
+          writtenKeys.add(key);
+          report.filled.push(Object.assign({ name: key, value: truncate(value, 30), matchReason: "Shared field match" }, item));
+          continue;
+        }
+        if (guard?.cancelled) return;
+      }
+      if (key && !value) report.noCrmValue.push(Object.assign({ name: key }, item));
+      report.manualReview.push(item);
+      manualEls.push({ item: item, el: el });
     }
-    var existing = genericExistingValue(el);
-    var key = genericFieldKey(field);
-    if (key && !genericKeyRepeatable(key) && (writtenKeys.has(key) || countLiveGenericKey(key) !== 1)) key = "";
-    var value = key ? genericCrmValue(fieldMap, key) : "";
-    if (key) matched.add(key);
-    if (existing) {
-      if (value) report.skippedExisting.push(Object.assign({ name: key, existingValue: truncate(existing, 30), reason: "Field already has a value" }, item));
-      continue;
-    }
-    field = liveFieldMeta(el);
-    key = genericFieldKey(field);
-    if (key && !genericKeyRepeatable(key) && (writtenKeys.has(key) || countLiveGenericKey(key) !== 1)) key = "";
-    value = key ? genericCrmValue(fieldMap, key) : "";
-    item.fieldLabel = field.label || item.fieldLabel;
-    item.type = (field.type || field.tagName || item.type).toLowerCase();
-    if (value && isFillable(el) && await setElementValue(el, value, { label: field.label, name: field.name, id: field.id, crmKey: key })) {
-      writtenKeys.add(key);
-      matched.add(key);
-      report.filled.push(Object.assign({ name: key, value: truncate(value, 30), matchReason: "Shared field match" }, item));
-      continue;
-    }
-    if (key && !value) report.noCrmValue.push(Object.assign({ name: key }, item));
-    report.manualReview.push(item);
-    manualEls.push({ item: item, el: el });
-  }
   }
 
   // Answering one control can reveal more (a country list shows the address lines), so the page is
@@ -6568,14 +6629,14 @@ async function autofillGeneric(crmMap, fields) {
     fieldMap = genericDerivedKeys(genericAddressMap(crmMap));
     var wrote = report.filled.length;
     await pass(fields);
-    if (report.filled.length === wrote) break;
-    await waitMs(300);
+    if (report.filled.length === wrote || guard?.cancelled) break;
+    if (!(await fillWait(300, guard))) break;
     fields = scanFormFields({ mode: "fill" }).filter(function (live) { return !seen.has(live.element); });
     if (!fields.length) break;
   }
   fieldMap = genericDerivedKeys(genericAddressMap(crmMap));
-  await fillGenericSplitDates(fieldMap, report, matched, manualEls);
-  await guessRemaining(fieldMap, report, manualEls, matched);
+  await fillGenericSplitDates(fieldMap, report, matched, manualEls, guard);
+  await guessRemaining(fieldMap, report, manualEls, matched, guard);
   report.unmatched = crmKeys.filter(function (crmKey) {
     return String(fieldMap[crmKey] || "").trim() && !matched.has(crmKey);
   });
@@ -6591,21 +6652,15 @@ async function autofillGeneric(crmMap, fields) {
  * into the last line. A page with one street control keeps the whole text.
  */
 function genericAddressMap(fieldMap) {
-  var present = {};
-  var live = scanFormFields({ mode: "full" });
-  for (var i = 0; i < live.length; i++) {
-    var key = genericFieldKey(liveFieldMeta(live[i].element));
-    if (key) present[key] = true;
-  }
-  var asked = Object.keys(present);
-  var out = Object.assign({}, fieldMap, normalizeAddressText(fieldMap, asked));
+  var present = countLiveGenericKeys();
+  var out = Object.assign({}, fieldMap, normalizeAddressText(fieldMap, Array.from(present.keys())));
   [
     { base: "location", lines: ["addressLine2", "addressLine3", "addressLine4"] },
     { base: "permanentAddress", lines: ["permanentAddressLine2", "permanentAddressLine3", "permanentAddressLine4"] },
   ].forEach(function (kind) {
-    var offered = kind.lines.filter(function (key) { return present[key] && !crmText(out[key]); });
+    var offered = kind.lines.filter(function (key) { return present.has(key) && !crmText(out[key]); });
     var parts = crmText(out[kind.base]).split(/[\n\r,;]+/).map(crmText).filter(Boolean);
-    if (!present[kind.base] || !offered.length || parts.length < 2) return;
+    if (!present.has(kind.base) || !offered.length || parts.length < 2) return;
     var slots = offered.length + 1;
     var lines = parts.slice(0, slots - 1);
     lines.push(parts.slice(slots - 1).join(", "));
@@ -6648,7 +6703,7 @@ function genericDatePart(field) {
  * Fill dates a page splits into day, month and year controls (selects or typed boxes). The date's
  * own label picks the CRM key; a date the page asks for in one control is matched elsewhere.
  */
-async function fillGenericSplitDates(fieldMap, report, matched, manualEls) {
+async function fillGenericSplitDates(fieldMap, report, matched, manualEls, guard) {
   var live = scanFormFields({ mode: "fill" });
   var dateKeys = Object.create(null);
   Object.keys(GENERIC_DATE_GROUPS).forEach(function (key) {
@@ -6695,6 +6750,7 @@ async function fillGenericSplitDates(fieldMap, report, matched, manualEls) {
     if (present.length < 2 || !date || matched.has(crmKey)) continue;
     var wrote = 0;
     for (var p = 0; p < present.length; p++) {
+      if (guard?.cancelled) break;
       var part = present[p];
       var piece = date[part];
       if (!piece) continue;
@@ -6706,7 +6762,7 @@ async function fillGenericSplitDates(fieldMap, report, matched, manualEls) {
         ok = !!option && applySelectOption(el, option);
       } else {
         var text = part === "y" && el.maxLength === 2 ? String(piece).slice(-2) : String(piece);
-        ok = await setElementValue(el, text, { label: field.label, name: field.name, id: field.id, crmKey: "splitDatePart" });
+        ok = await setElementValue(el, text, { label: field.label, name: field.name, id: field.id, crmKey: "splitDatePart", guard: guard });
       }
       if (!ok) continue;
       wrote++;
@@ -6769,7 +6825,7 @@ function isTypeaheadInput(el) {
  * Type a value into a look-up box and take the suggestion that names it. A page that offers
  * nothing keeps the typed text. A page that offers only other names gets the box cleared.
  */
-async function fillTypeahead(el, value) {
+async function fillTypeahead(el, value, guard) {
   var text = String(value || "").trim();
   if (!text) return false;
   var proto = window.HTMLInputElement.prototype;
@@ -6782,7 +6838,7 @@ async function fillTypeahead(el, value) {
   write(text);
   var options = [];
   for (var attempt = 0; attempt < 6 && !options.length; attempt++) {
-    await waitMs(120 + attempt * 60);
+    if (!(await fillWait(120 + attempt * 60, guard))) return false;
     options = getScopedComboboxOptions(el).filter(function (option) {
       return !/no option found|no matches found|no results/i.test(option.textContent || "");
     });
@@ -6799,7 +6855,7 @@ async function fillTypeahead(el, value) {
     if (score > bestScore) { bestScore = score; best = option; }
   });
   if (best && bestScore >= 80 && safeClick(best, "option")) {
-    await waitMs(80);
+    await fillWait(80, guard);
     return true;
   }
   write("");
@@ -6811,10 +6867,11 @@ async function fillTypeahead(el, value) {
  * Fill the remaining empty text, date and select controls with the closest CRM value, mark each
  * on the page, and ask staff to confirm or remove it. Radios, checkboxes and files stay manual.
  */
-async function guessRemaining(fieldMap, report, manualEls, matched) {
+async function guessRemaining(fieldMap, report, manualEls, matched, guard) {
   var keys = Object.keys(fieldMap).filter(function (key) { return String(fieldMap[key] || "").trim() && SYNONYM_MAP[key]; });
   if (!keys.length) return;
-  if (report.filled.length) await waitMs(250);
+  if (report.filled.length) await fillWait(250, guard);
+  if (guard?.cancelled) return;
   var live = scanFormFields({ mode: "fill" });
   warmSynonymCaches();
   precomputeFieldMatchMeta(live);
@@ -6823,6 +6880,7 @@ async function guessRemaining(fieldMap, report, manualEls, matched) {
   var repeatable = { phone: 1, email: 1, phoneCountryCode: 1 };
   var radioGroups = {};
   for (var i = 0; i < live.length; i++) {
+    if (guard?.cancelled) break;
     var field = live[i];
     var el = field.element;
     var isRadio = (field.type || "").toLowerCase() === "radio";
@@ -6860,10 +6918,10 @@ async function guessRemaining(fieldMap, report, manualEls, matched) {
       written = isRadio
         ? setRadioGroupValue(el, value, best)
         : kind === "typeahead"
-          ? await fillTypeahead(el, value)
-          : await setElementValue(el, value, { label: label, name: field.name, id: field.id, crmKey: best, guess: true });
+          ? await fillTypeahead(el, value, guard)
+          : await setElementValue(el, value, { label: label, name: field.name, id: field.id, crmKey: best, guess: true, guard: guard });
       // A dropdown can fill the lists below it (a qualification fills its grades). Give the page time.
-      if (written && kind === "select") await waitMs(350);
+      if (written && kind === "select") await fillWait(350, guard);
     } catch (error) { written = false; }
     if (!written) { guessRestore(el, before); continue; }
     matched.add(best);
@@ -7167,10 +7225,19 @@ function applyAddressChoice(fieldMap, choice) {
 }
 
 function pageSuffixedSections(sections) {
-  if (!ACTIVE_PORTAL) return [];
+  if (!refreshActivePortal()) return [];
   var suffixed = new Set();
-  Object.keys(ACTIVE_PORTAL.selectorOverrides || {}).forEach(function (k) { suffixed.add(k); });
-  (ACTIVE_PORTAL.splitDates || []).forEach(function (s) { suffixed.add(s.key); });
+  // A portal declaring suffixedSectionsByPage takes several records on one screen only, so there a
+  // key counts only while its own control is on this page. Other portals count their whole config.
+  var counts = function (selectors) {
+    if (!ACTIVE_PORTAL.suffixedSectionsByPage) return true;
+    return selectors.filter(Boolean).some(function (selector) {
+      try { return Boolean(document.querySelector(selector)); } catch (error) { return false; }
+    });
+  };
+  var overrides = ACTIVE_PORTAL.selectorOverrides || {};
+  Object.keys(overrides).forEach(function (k) { if (counts([].concat(overrides[k]))) suffixed.add(k); });
+  (ACTIVE_PORTAL.splitDates || []).forEach(function (s) { if (counts([s.day, s.month, s.year])) suffixed.add(s.key); });
   (ACTIVE_PORTAL.customDropdowns || []).forEach(function (s) { suffixed.add(s.key); });
   (ACTIVE_PORTAL.modalKindScopes || []).forEach(function (scope) {
     Object.keys(scope.kinds || {}).forEach(function (kind) {

@@ -26,10 +26,15 @@ async function clearCache() {
 
 async function readCache() {
   const stored = await chrome.storage.session.get(CACHE_KEY);
-  const cache = stored[CACHE_KEY] || null;
+  let cache = stored[CACHE_KEY] || null;
   if (cache && cache.expiresAt <= Date.now()) {
     await clearCache();
     return null;
+  }
+  // A cache stored without an id gets one here. Callers run serialized, and expiry is not extended.
+  if (cache && !cache.copyId) {
+    cache = { ...cache, copyId: crypto.randomUUID() };
+    await chrome.storage.session.set({ [CACHE_KEY]: cache });
   }
   return cache;
 }
@@ -42,16 +47,17 @@ async function storeCache(profile) {
   return cache;
 }
 
-async function touchCache() {
+// Bookkeeping from a fill, an attachment or the popup lands only on the Copy it started with.
+async function updateCopiedStudent(copyId, update) {
   const cache = await readCache();
-  return cache ? storeCache(cache) : null;
+  if (!cache || !copyId || cache.copyId !== copyId) return { cache, copyChanged: true };
+  return { cache: await update(cache) };
 }
 
 // Which portal fields each CRM document was attached to, kept with the copied student so the
 // popup can show it again after it closes. A new Copy or Clear drops it.
-async function recordAttachment(key, label) {
-  const cache = await readCache();
-  if (!cache || typeof key !== "string" || typeof label !== "string") return cache;
+async function recordAttachment(cache, key, label) {
+  if (typeof key !== "string" || typeof label !== "string") return cache;
   if (!cache.documents.some((document) => document.key === key)) return cache;
   const attached = { ...(cache.attached || {}) };
   const labels = attached[key] || [];
@@ -63,9 +69,7 @@ async function recordAttachment(key, label) {
 // Which saved record of each repeating section (education, work) the next Autofill uses. It is kept
 // with the copied student so it survives the popup closing. A new Copy or Clear drops it.
 // `used` lists the records an Autofill filled, so the popup can mark them as used.
-async function setRecordChoice(choices, used) {
-  const cache = await readCache();
-  if (!cache) return cache;
+async function setRecordChoice(cache, choices, used) {
   const valid = (title, record) => /^[A-Za-z ]{1,40}$/.test(title) && Number.isInteger(record) && record >= 1 && record <= 5;
   const plain = (value) => value && typeof value === "object" && !Array.isArray(value) ? Object.entries(value).slice(0, 20) : [];
   const recordChoice = { ...(cache.recordChoice || {}) };
@@ -108,6 +112,21 @@ function validDocuments(documents, sourceOrigin) {
   return valid && unique ? documents.map((document) => ({ ...document })) : null;
 }
 
+// A fill or attachment in a portal page asks whether its Copy still holds. It is told yes or no and
+// nothing else. Only this extension's content scripts on pages Autofill may run on are answered.
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (!message || message.action !== "isActiveCopy") return false;
+  if (sender.id !== chrome.runtime.id || !sender.tab || !SAMS_ALLOWLIST.isFillTarget(sender.url)) {
+    sendResponse({ current: false });
+    return false;
+  }
+  serialized(async () => (await readCache())?.copyId).then(
+    (copyId) => sendResponse({ current: Boolean(copyId) && copyId === message.copyId }),
+    () => sendResponse({ current: false }),
+  );
+  return true;
+});
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || !CACHE_ACTIONS.includes(message.action)) return false;
   if (!SAMS_ALLOWLIST.isPopupSender(sender)) {
@@ -121,11 +140,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       sendResponse({ error: "The copied student profile was not valid. Copy it again from an approved CRM profile." });
       return false;
     }
-    operation = async () => ({ cache: await storeCache(profile) });
+    operation = async () => ({ cache: await storeCache({ ...profile, copyId: crypto.randomUUID() }) });
   } else if (message.action === "getStudentCache") operation = async () => ({ cache: await readCache() });
-  else if (message.action === "touchStudentCache") operation = async () => ({ cache: await touchCache() });
-  else if (message.action === "setRecordChoice") operation = async () => ({ cache: await setRecordChoice(message.choices, message.used) });
-  else if (message.action === "recordAttachedDocument") operation = async () => ({ cache: await recordAttachment(message.key, message.label) });
+  else if (message.action === "touchStudentCache") operation = () => updateCopiedStudent(message.copyId, storeCache);
+  else if (message.action === "setRecordChoice") {
+    operation = () => updateCopiedStudent(message.copyId, (cache) => setRecordChoice(cache, message.choices, message.used));
+  } else if (message.action === "recordAttachedDocument") {
+    operation = () => updateCopiedStudent(message.copyId, (cache) => recordAttachment(cache, message.key, message.label));
+  }
   else {
     operation = async () => {
       await clearCache();

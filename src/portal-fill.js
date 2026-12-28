@@ -195,6 +195,30 @@ if (!globalThis.__SAMS_PORTAL_FILL_LOADED__) {
     return { mappedPortal: SAMS_ENGINE.activePortalId(), path: location.pathname, hash: location.hash, fields };
   }
 
+  // Fills and attachments belong to one Copy. The worker alone holds it and answers only yes or no.
+  // No answer counts as no. Closing the popup changes nothing here.
+  async function isActiveCopy(copyId) {
+    if (!copyId) return false;
+    try {
+      const response = await chrome.runtime.sendMessage({ action: "isActiveCopy", copyId });
+      return response?.current === true;
+    } catch {
+      return false;
+    }
+  }
+
+  // The engine asks again after every wait and stops for good once the Copy is gone.
+  function fillGuard(copyId) {
+    const guard = {
+      cancelled: false,
+      async check() {
+        if (!guard.cancelled) guard.cancelled = !(await isActiveCopy(copyId));
+        return !guard.cancelled;
+      },
+    };
+    return guard;
+  }
+
   // One port per popup request, bound to this document. Navigation closes it, and the popup never reconnects.
   chrome.runtime.onConnect.addListener((port) => {
     if (port.name !== "sams-autofill") return;
@@ -209,7 +233,7 @@ if (!globalThis.__SAMS_PORTAL_FILL_LOADED__) {
       try { port.postMessage(response); } catch { /* port closed */ }
     };
     port.onMessage.addListener(async (message) => {
-      if (!message || !["prepare", "autofill", "listUploads", "showUpload", "attachDocument", "pageSections", "captureFields"].includes(message.action)) return;
+      if (!message || !["prepare", "autofill", "listUploads", "showUpload", "attachDocument", "pageSections", "recordRouting", "captureFields"].includes(message.action)) return;
       if (message.action === "prepare") origin = message.origin;
       const problem = pageProblem(origin);
       if (problem) {
@@ -224,14 +248,25 @@ if (!globalThis.__SAMS_PORTAL_FILL_LOADED__) {
         reply({ ready: true });
         return;
       }
-      if (message.action === "pageSections") {
+      if (message.action === "pageSections" || message.action === "recordRouting") {
         // Section names and CRM key names only. No student values are sent to or read from the page.
         const asked = Array.isArray(message.sections) ? message.sections.slice(0, 20) : [];
         const sections = asked
           .filter((section) => section && typeof section.title === "string" && Array.isArray(section.keys))
           .map((section) => ({ title: section.title.slice(0, 40), keys: section.keys.filter((key) => typeof key === "string").slice(0, 40) }));
         try {
-          reply({ titles: SAMS_ENGINE.pageRecordSections(sections), suffixedTitles: SAMS_ENGINE.pageSuffixedSections ? SAMS_ENGINE.pageSuffixedSections(sections) : [], singleAddress: SAMS_ENGINE.pageSingleAddress() });
+          if (message.action === "pageSections") {
+            const simultaneous = sections.length ? SAMS_ENGINE.pageSuffixedSections(sections) : [];
+            reply({
+              titles: sections.length ? SAMS_ENGINE.pageRecordSections(sections).filter((title) => !simultaneous.includes(title)) : [],
+              singleAddress: SAMS_ENGINE.pageSingleAddress(),
+            });
+          } else {
+            reply({
+              suffixedTitles: sections.length ? SAMS_ENGINE.pageSuffixedSections(sections) : [],
+              singleAddress: Boolean(message.checkAddress && SAMS_ENGINE.pageSingleAddress()),
+            });
+          }
         } catch (error) {
           reply({ error: error.message || String(error) });
         }
@@ -254,12 +289,23 @@ if (!globalThis.__SAMS_PORTAL_FILL_LOADED__) {
         return;
       }
       if (message.action === "attachDocument") {
+        // The file was read after staff chose it, so ask again right before it is assigned.
+        if (!(await isActiveCopy(message.copyId))) {
+          reply({ error: "The copied student was replaced, cleared or expired. Nothing was attached. Scan the page again." });
+          return;
+        }
         reply(attachDocument(uploads, message.key, message.file));
         return;
       }
       try {
+        const guard = fillGuard(message.copyId);
+        if (!(await guard.check())) {
+          reply({ filled: [], cancelled: true });
+          return;
+        }
         const fieldMap = SAMS_ENGINE.applyAddressChoice(message.fieldMap || {}, message.addressChoice);
-        reply(await SAMS_ENGINE.autofillPage(fieldMap, SAMS_ENGINE.scanFormFields({ mode: "fill" })));
+        const report = await SAMS_ENGINE.autofillPage(fieldMap, SAMS_ENGINE.scanFormFields({ mode: "fill" }), 0, [], guard);
+        reply({ ...report, cancelled: guard.cancelled });
       } catch (error) {
         reply({ error: error.message || String(error) });
       }

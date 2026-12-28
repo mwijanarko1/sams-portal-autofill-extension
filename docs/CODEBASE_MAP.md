@@ -158,4 +158,4 @@ Safari testing is manual. Playwright WebKit and `npm run test:e2e` cannot test t
 - **Portal autosave.** The extension cannot block a portal from saving or uploading after `input` and `change` events.
 - **Greenwich telephone.** Greenwich limits Home Telephone to 11 characters. Staff must correct longer non-UK numbers.
 - **One value per field.** The cache keeps one value per key. A second education, passport, visa, work, or reference entry is not stored.
-- **Student replacement.** A popup cache read can race with a fill that is already running. There is no operation token yet.
+- **Student replacement.** A running fill stops after its next wait once the Copy it started with is replaced, cleared or expired. Values already written stay on the page. A document attach asks the same question right before it assigns the file. A replacement that lands between that answer and the assignment is not caught, but the worker then refuses to record the attachment.
