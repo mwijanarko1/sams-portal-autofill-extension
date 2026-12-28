@@ -4,17 +4,20 @@ globalThis.SAMS_PORTALS = globalThis.SAMS_PORTALS || [];
 // Status, QU Qualifications, PS Statements, EX Employment, SU Disclose and Submit,
 // RF References, AS Checklist; live-verified 2026-12-18). Every mapped selector below
 // is scoped to its inventoried panel, and the engine's allowedContainers guard refuses
-// any control outside these six panels, so the Declaration panel (SU), the hidden
-// References panel (RF) and the Checklist panel (AS) stay manual whole even if they
-// were to reuse a mapped id. RF measured 0 controls and invisible on the 2026-12-18
-// walk (its tab anchor carries no menu class), confirming the 2026-12-17 follow-up:
-// there are no reachable controls to map or block beyond the whole-panel block below.
+// any control outside these seven panels, so the Declaration panel (SU) and the
+// Checklist panel (AS) stay manual whole even if they were to reuse a mapped id.
+// References (RF) was empty on the 2026-12-18 walk and showed six first-referee
+// controls on a later draft (read-only inventory, 2026-12-28). Only referee name,
+// email and telephone have a CRM source. The second referee block was hidden and
+// blank on that draft: its exact ids are mapped, and the scanner writes a control
+// only while it is visible.
 const BRUNEL_PD = "#TAB-MAIN-PD";
 const BRUNEL_PI = "#TAB-MAIN-PI";
 const BRUNEL_FD = "#TAB-MAIN-FD";
 const BRUNEL_QU = "#TAB-MAIN-QU";
 const BRUNEL_PS = "#TAB-MAIN-PS";
 const BRUNEL_EX = "#TAB-MAIN-EX";
+const BRUNEL_RF = "#TAB-MAIN-RF";
 const config = {
   id: "brunel",
   name: "Brunel University London",
@@ -138,6 +141,16 @@ const config = {
     cvCurrentEmployer2: [`${BRUNEL_EX} #OA_EMORG2`],
     cvCurrentJobTitle3: [`${BRUNEL_EX} #OA_EMTTL3`],
     cvCurrentEmployer3: [`${BRUNEL_EX} #OA_EMORG3`],
+    // References: the single-box name, email and telephone only. Job title,
+    // organisation and relationship have no CRM source and stay manual.
+    // Referee 1 takes the plain keys and referee 2 the suffixed keys, so the
+    // second record never moves into the first block while its own is hidden.
+    referenceName: [`${BRUNEL_RF} #IPQ_OA_REF1NME`],
+    referenceEmail: [`${BRUNEL_RF} #IPQ_REF_EMAIL1`],
+    referencePhone: [`${BRUNEL_RF} #IPQ_REF_TEL1`],
+    referenceName2: [`${BRUNEL_RF} #IPQ_OA_REF2NME`],
+    referenceEmail2: [`${BRUNEL_RF} #IPQ_REF_EMAIL2`],
+    referencePhone2: [`${BRUNEL_RF} #IPQ_REF_TEL2`],
   },
   valueMaps: {
     funding: {
@@ -286,14 +299,30 @@ const config = {
         previousSubject5: `${BRUNEL_PI} #OA_CRSNAM5`,
       },
     },
+    // A referee block never mixes two people: an existing name, email or
+    // telephone that disagrees with the copied record leaves all three manual.
+    {
+      selectors: {
+        referenceName: `${BRUNEL_RF} #IPQ_OA_REF1NME`,
+        referenceEmail: `${BRUNEL_RF} #IPQ_REF_EMAIL1`,
+        referencePhone: `${BRUNEL_RF} #IPQ_REF_TEL1`,
+      },
+    },
+    {
+      selectors: {
+        referenceName2: `${BRUNEL_RF} #IPQ_OA_REF2NME`,
+        referenceEmail2: `${BRUNEL_RF} #IPQ_REF_EMAIL2`,
+        referencePhone2: `${BRUNEL_RF} #IPQ_REF_TEL2`,
+      },
+    },
   ],
   revealingKeys: ["holdsUkOrIrishPassport", "everHeldUkVisa", "previousUkStudy", "englishTestType"],
   phoneKeepsDialPrefix: true,
   // No dial-code control and the phone labels ask for the country code (Manchester pattern).
   phoneKeepsUkPrefix: true,
-  // Only the six inventoried content panels may fill (engine allowedContainers guard);
-  // the Checklist, hidden References and Declaration panels stay manual whole.
-  allowedContainers: [BRUNEL_PD, BRUNEL_PI, BRUNEL_FD, BRUNEL_QU, BRUNEL_PS, BRUNEL_EX],
+  // Only the seven inventoried content panels may fill (engine allowedContainers
+  // guard); the Checklist and Declaration panels stay manual whole.
+  allowedContainers: [BRUNEL_PD, BRUNEL_PI, BRUNEL_FD, BRUNEL_QU, BRUNEL_PS, BRUNEL_EX, BRUNEL_RF],
   extraSynonyms: {
     title: ["title"],
     givenName: ["forename"],
@@ -549,11 +578,9 @@ const config = {
     "#IPQ_OA_EMEND3_DAY",
     "#IPQ_OA_EMEND3_MONTH",
     "#IPQ_OA_EMEND3_YEAR",
-    // Manual-whole panels outside allowedContainers: the Declaration panel (SU),
-    // the hidden References panel (RF, 0 controls when walked 2026-12-18) and the
-    // Checklist panel (AS). Their fields stay blocked explicitly as well.
+    // Manual-whole panels outside allowedContainers: the Declaration panel (SU)
+    // and the Checklist panel (AS). Their fields stay blocked explicitly as well.
     "#TAB-MAIN-SU",
-    "#TAB-MAIN-RF",
     "#TAB-MAIN-AS",
     "#IPQ_OA_DISAB",
     "#IPQ_OA_CC",
@@ -576,6 +603,11 @@ const config = {
     `${BRUNEL_QU} input:not(#IPQ_OA_QDESC1):not(#IPQ_OA_QUINS1):not(#IPQ_OA_QGRDN1):not(#IPQ_OA_ENGGRADE):not(#IPQ_OA_ENGOTH):not(#IPQ_OA_QDESC2):not(#IPQ_OA_QUINS2):not(#IPQ_OA_QGRDN2):not(#IPQ_OA_QDESC3):not(#IPQ_OA_QUINS3):not(#IPQ_OA_QGRDN3):not(#IPQ_OA_QDESC4):not(#IPQ_OA_QUINS4):not(#IPQ_OA_QGRDN4):not(#IPQ_OA_QDESC5):not(#IPQ_OA_QUINS5):not(#IPQ_OA_QGRDN5)`,
     `${BRUNEL_PS} input`,
     `${BRUNEL_EX} input:not(#OA_EMTTL1):not(#OA_EMORG1):not(#OA_EMTTL2):not(#OA_EMORG2):not(#OA_EMTTL3):not(#OA_EMORG3)`,
+    // References: everything but the six contact boxes, including job title,
+    // organisation, relationship and the hidden plumbing inputs.
+    `${BRUNEL_RF} input:not(#IPQ_OA_REF1NME):not(#IPQ_REF_EMAIL1):not(#IPQ_REF_TEL1):not(#IPQ_OA_REF2NME):not(#IPQ_REF_EMAIL2):not(#IPQ_REF_TEL2)`,
+    `${BRUNEL_RF} select`,
+    `${BRUNEL_RF} textarea`,
     `${BRUNEL_PD} select:not(#IPR_TITL):not(#OA_RESUK):not(#IPR_CODC):not(#IPR_COD2)`,
     `${BRUNEL_PI} select:not(#OA_PPT):not(#OA_VISAREF):not(#OA_VISA):not(#OA_UKSTUDY)`,
     `${BRUNEL_FD} select:not(#IPQ_OA_NAT):not(#IPQ_OA_COB):not(#IPQ_OA_CODRES):not(#OA_UKVISA):not(#OA_FINSUP1)`,

@@ -21,7 +21,7 @@ Start Application. Tabs load lazily into the one `SIW_IPP_IPR` document:
 | Qualifications | `#TAB-MAIN-QU` | Qualification blocks 1–5 in the DOM (level, award and subject, institution, years, split dates, result), English branch (type, split date, overall and component scores), pre-sessional and GMAT branches, document uploads |
 | Statements | `#TAB-MAIN-PS` | Personal statement file upload only (plus hidden research/creative-writing branches) |
 | Employment | `#TAB-MAIN-EX` | CV upload, employment blocks (job title, organisation, full/part-time, split dates) |
-| References | `#TAB-MAIN-RF` | Hidden tab (container present but empty; re-confirmed 2026-12-18 — see Tests) |
+| References | `#TAB-MAIN-RF` | Referee contacts. Empty on 2026-12-18; six first-referee controls visible on a later draft (read-only inventory 2026-12-28, see References) |
 | Disclose and Submit | `#TAB-MAIN-SU` | Disability, criminal convictions, disclosure/third-party consents, declaration (panel outside `allowedContainers`: manual whole) |
 
 There are no gender, ethnicity or previous-surname controls on this portal, and no
@@ -188,6 +188,24 @@ suffixed split-date specs `cvWorkStartDate<n>`/`cvWorkEndDate<n>` →
 `#IPQ_OA_EMBEG<n>_*` / `#IPQ_OA_EMEND<n>_*`, each under its own `recordGroups` guard.
 The full/part-time id `#OA_QMOA1` is reused by every block (3 live copies), so no
 block's mode answer can be mapped safely even for block 1.
+
+### References
+
+Read-only inventory 2026-12-28. A live Campora retest on build `69b862fb` filled and verified all three first-referee contacts. A second Autofill preserved the three values. The unrelated manual fields and the hidden second block stayed unchanged, and a fresh reopen matched the draft baseline.
+
+| Control | Label | Extension |
+|---|---|---|
+| `#IPQ_OA_REF1NME` | Name (full) | `referenceName` |
+| `#IPQ_REF_EMAIL1` | Email | `referenceEmail` |
+| `#IPQ_REF_TEL1` | Telephone | `referencePhone` |
+| `#IPQ_OA_REF1POS` | Job Title | Manual: no CRM source |
+| `#IPQ_OA_REF1INS` | Organisation | Manual: no CRM source |
+| `#IPQ_OA_REF1REL` | Relationship | Manual: no CRM source |
+| `#IPQ_OA_REF2NME`, `#IPQ_REF_EMAIL2`, `#IPQ_REF_TEL2` | Second referee | `referenceName2`, `referenceEmail2`, `referencePhone2`; only while visible |
+| `#IPQ_OA_REF2POS`, `#IPQ_OA_REF2INS`, `#IPQ_OA_REF2REL` | Second referee | Manual: no CRM source |
+| `#IPQ_OA_RF_VAL`, `#IPQ_OA_RF_VALTXT`, `#activetabs` | Hidden plumbing | Blocked |
+
+The second block had no rendered area on the tested draft, with no toggle in the panel. It stayed blank even though the Campora record supplied both referee groups. A visible second block, a conflicting prefilled referee, and a SAMS CRM source with referee data still need live checks. Each block has its own record guard that leaves all three boxes manual if an existing name, email or telephone disagrees with the copied referee.
 
 ### Disclose and Submit
 
