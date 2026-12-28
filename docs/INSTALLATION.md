@@ -78,4 +78,6 @@ The extension checks GitHub for a newer release every few hours. When one exists
 
 To update Chrome later, download the new approved zip, unzip it, then on `chrome://extensions` select **Remove** on the old copy (or use **Reload** if you replaced the same folder) and load the new folder with **Load unpacked**.
 
+If you build into a folder Chrome already has loaded, select **Reload** for SAMS Portal Autofill before testing the new build. Restarting the browser with that folder in place can leave an earlier service worker active.
+
 To update Safari later, download the new approved Safari zip, unzip it, and add the new folder again with **Develop** → **Add Temporary Extension…**.
