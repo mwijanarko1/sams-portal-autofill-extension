@@ -4780,10 +4780,10 @@ function recordDateParts(raw) {
  * country for the active kind. No address part fills beside a preselected country
  * from another address; staff change the country first, then the parts can fill.
  * Scopes without a countryGate, a missing popup, no active kind and a placeholder
- * country selection never block.
+ * country selection never block. Returns a Map of blocked key to the note staff need.
  */
 function modalCountryBlockedKeys(fieldMap) {
-  var blocked = new Set();
+  var blocked = new Map();
   var scopes = (ACTIVE_PORTAL && ACTIVE_PORTAL.modalKindScopes) || [];
   scopes.forEach(function (scope) {
     var gate = scope.countryGate;
@@ -4821,7 +4821,10 @@ function modalCountryBlockedKeys(fieldMap) {
     var agrees = Boolean(candidate) && (normalize(shown) === normalize(candidate) ||
       (shownCountry && shownCountry === candidateCountry));
     if (!agrees) {
-      Object.keys(scope.kinds[kindName] || {}).forEach(function (key) { blocked.add(key); });
+      var note = candidate
+        ? "The address was left empty because the form shows a different country. Select the country for the copied address and run Autofill again. If that country is unavailable, enter the address by hand."
+        : "Address not filled: no country was copied or found for this address. Enter the address by hand.";
+      Object.keys(scope.kinds[kindName] || {}).forEach(function (key) { blocked.set(key, note); });
     }
   });
   return blocked;
@@ -5950,6 +5953,8 @@ async function autofillPage(fieldMap, fields, followUp, rebuilt, guard) {
       type: manualType || manualField.tagName,
       required: !!manualField.required,
     };
+    var gateNote = modalCountryBlocked.get(manualField.overrideCrmKey);
+    if (gateNote && crmText(fieldMap[manualField.overrideCrmKey])) manualItem.note = gateNote;
     manualReview.push(manualItem);
 
     var topKey = "";

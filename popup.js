@@ -949,6 +949,8 @@ async function autofill() {
       used[ADDRESS_SECTION.title] = addressRecord;
     }
     const advanceNote = Object.entries(advance).map(([title, record]) => ` Next ${title.toLowerCase()} fill uses record ${record}.`).join("");
+    // Why copied values were held back, when staff can do something about it.
+    const heldNote = [...new Set(result.manualReview.map((item) => item.note).filter(Boolean))].map((note) => ` ${note}`).join("");
     // Kept from Chrome: one successful frame counts as activity. All-frame failure threw above.
     const touched = await runtimeMessage(Object.keys(advance).length || Object.keys(used).length
       ? { action: "setRecordChoice", choices: advance, used, copyId }
@@ -960,14 +962,14 @@ async function autofill() {
     } else if (touched.copyChanged) {
       setStatus("warning", `The copied student changed during Autofill. ${result.filled.length} fields were filled with the previous copy. Review the page before continuing.`);
     } else if (failures.length) {
-      setStatus("warning", `${result.filled.length} fields filled in ${reports.length} of ${outcomes.length} page frames. Some frames were not filled: review the whole page before continuing.${advanceNote}`);
+      setStatus("warning", `${result.filled.length} fields filled in ${reports.length} of ${outcomes.length} page frames. Some frames were not filled: review the whole page before continuing.${heldNote}${advanceNote}`);
       addList("Frames not filled", failures.map((failure) => `Frame ${failure.frameId}: ${failure.error}`));
     } else if (reports.some((report) => !report.mapping)) {
       const guessed = result.filled.filter((item) => item.guessed).length;
       const guessNote = guessed ? ` ${guessed} ${guessed === 1 ? "is a best guess" : "are best guesses"}, highlighted on the page: choose Yes or Remove next to each.` : "";
       setStatus("success", `${result.filled.length} fields filled using shared matching for this website.${guessNote}${advanceNote}`);
     } else {
-      setStatus("success", `${result.filled.length} fields filled.${advanceNote}`);
+      setStatus(heldNote ? "warning" : "success", `${result.filled.length} fields filled.${heldNote}${advanceNote}`);
     }
     addList("Filled", result.filled.filter((item) => !item.guessed));
     addList("Best guesses, confirm on the page", result.filled.filter((item) => item.guessed));

@@ -27,6 +27,13 @@ Slate (Technolutions) application. All form controls carry generated UUID ids (`
 
 Generic-engine baseline (2026-12-14, first page About You): blank 10, filled 4, eligible-missed/still-blank 6.
 
+## Add Address country guard (issue #20, 2026-12-28)
+
+The Country select has no blank option and arrives preselected. When it does not match the copied
+country for the checked kind, no address part fills, because a preselected default cannot be told
+apart from a staff choice. The popup now says why: choose the student's country and Autofill again,
+or enter the address by hand when no country was copied. A live retest is still pending.
+
 ## Journey / section shape
 
 | Nav label | Path / route | Status |
