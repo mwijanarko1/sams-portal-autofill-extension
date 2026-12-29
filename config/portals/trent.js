@@ -131,10 +131,25 @@ const config = {
       ],
       // When the popup country select already shows a preselected country that
       // disagrees with the copied address country for the checked kind, no address
-      // part fills (engine modalCountryBlockedKeys). Staff change the country first.
+      // part fills (engine modalCountryBlockedKeys), except on a blank address form:
+      // there Autofill first sets the copied country (engine replaceBlankAddressCountry).
       countryGate: {
         selector: "#form_80014356-c9bd-4a50-98a1-dc6b07416f94_country",
         countryKeys: { permanent: "permanentCountry", mailing: "countryName" },
+        // Read live 2026-12-29: the title sits in a header that is a direct child of the
+        // picker's form, and a fresh form holds these required controls empty. The title
+        // is not Add-only; the empty required controls are what show a blank address.
+        blankForm: {
+          header: "div.header",
+          title: "Address Information",
+          required: [
+            "#form_80014356-c9bd-4a50-98a1-dc6b07416f94_street",
+            "#form_80014356-c9bd-4a50-98a1-dc6b07416f94_city",
+            "#form_80014356-c9bd-4a50-98a1-dc6b07416f94_postal",
+          ],
+          // The region list belongs to the country, so it is not re-checked after the change.
+          dependent: ["#form_80014356-c9bd-4a50-98a1-dc6b07416f94_region"],
+        },
       },
       kinds: {
         permanent: {

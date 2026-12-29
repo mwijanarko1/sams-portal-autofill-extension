@@ -4774,6 +4774,101 @@ function recordDateParts(raw) {
   return null;
 }
 
+/** The one kind a radio-kind modal scope has checked, or "" with none or two. */
+function checkedRadioKind(scope) {
+  var checked = [];
+  (scope.kindRadios || []).forEach(function (radio) {
+    var el = null;
+    try { el = document.querySelector(radio.selector); } catch (error) { /* invalid selector */ }
+    if (el && el.checked && checked.indexOf(radio.kind) < 0) checked.push(radio.kind);
+  });
+  return checked.length === 1 ? checked[0] : "";
+}
+
+/** True when a country option names the copied country. */
+function countryOptionAgrees(option, candidate) {
+  var shown = option ? String(option.textContent || option.value || "").trim() : "";
+  if (!shown || !candidate) return false;
+  if (normalize(shown) === normalize(candidate)) return true;
+  var shownCountry = resolveCountry(shown, false) || resolveCountry(shown, true);
+  return Boolean(shownCountry) && shownCountry === (resolveCountry(candidate, false) || resolveCountry(candidate, true));
+}
+
+/** The only element a selector names, when it sits in this form. */
+function onlyInForm(selector, form) {
+  var found = document.querySelectorAll(selector);
+  return found.length === 1 && found[0].form === form ? found[0] : null;
+}
+
+/**
+ * Whether the form around a country picker is a blank address (`countryGate.blankForm`):
+ * its own visible header carries the exact title above the picker, and every `required`
+ * and `dependent` control is in that form, shown, writable, natively required and empty.
+ * A saved address holds details, so it does not pass.
+ */
+function isBlankAddressForm(country, blank) {
+  var form = country.closest("form");
+  if (!form) return false;
+  var headers = Array.prototype.filter.call(form.children, function (child) {
+    return child.matches(blank.header) && isShown(child) && String(child.textContent || "").trim() === blank.title &&
+      Boolean(child.compareDocumentPosition(country) & Node.DOCUMENT_POSITION_FOLLOWING);
+  });
+  if (headers.length !== 1) return false;
+  return blank.required.concat(blank.dependent).every(function (selector) {
+    var el = onlyInForm(selector, form);
+    return Boolean(el) && el.required && !el.disabled && !el.readOnly && isShown(el) && el.value === "";
+  });
+}
+
+/**
+ * The one country mismatch Autofill settles itself: a kind is checked on a blank address
+ * form whose picker rests on another country. Changes only that picker, to the one option
+ * the strict country picker accepts for the copied country of that kind. Returns null when
+ * nothing was written (modalCountryBlockedKeys then decides as before); otherwise the key,
+ * the filled row once the live form confirms the change, and the keys to hold when not.
+ */
+async function replaceBlankAddressCountry(fieldMap, guard) {
+  var scopes = (ACTIVE_PORTAL && ACTIVE_PORTAL.modalKindScopes) || [];
+  for (var i = 0; i < scopes.length; i++) {
+    var scope = scopes[i];
+    var gate = scope.countryGate;
+    if (!gate || !gate.blankForm || guard?.cancelled) continue;
+    var kind = checkedRadioKind(scope);
+    var key = kind ? gate.countryKeys[kind] : "";
+    if (!key || !modalCountryBlockedKeys(fieldMap).has(key)) continue;
+    var value = crmText(fieldMap[key]);
+    var found = document.querySelectorAll(gate.selector);
+    var country = found.length === 1 && found[0].tagName === "SELECT" ? found[0] : null;
+    if (!value || !country || !isShown(country) || !isFillable(country) || !isBlankAddressForm(country, gate.blankForm)) continue;
+    var form = country.form;
+    var picked = pickStrictCountryOption(
+      Array.from(country.options), value, [value].concat(countryAliases(value)), key,
+      resolveCountry(value, false), null, function (o) { return !o.value || o.disabled; },
+      function (o) { return o.text; }, function (o) { return o.value; }
+    );
+    if (!picked || !countryOptionAgrees(picked, value) || !applySelectOption(country, picked)) continue;
+    // The page may rebuild the address controls for the new country.
+    await fillWait(800, guard);
+    var after = document.querySelectorAll(gate.selector);
+    var live = after.length === 1 && after[0].tagName === "SELECT" ? after[0] : null;
+    var confirmed = Boolean(live && form && live.form === form && isShown(live) && isFillable(live)) && checkedRadioKind(scope) === kind &&
+      countryOptionAgrees(live.options[live.selectedIndex], value) &&
+      gate.blankForm.required.every(function (selector) {
+        var el = onlyInForm(selector, form);
+        return Boolean(el) && el.value === "";
+      });
+    return {
+      key: key,
+      keys: Object.keys(scope.kinds[kind] || {}),
+      row: confirmed ? {
+        name: key, value: truncate(value, 30), fieldName: live.name || live.id || "", fieldLabel: "Country",
+        score: 1000, matchReason: "Country for a blank address",
+      } : null,
+    };
+  }
+  return null;
+}
+
 /**
  * Address keys of a modal kind scope (`countryGate: {selector, countryKeys}`) whose
  * country select already shows a country that disagrees with the copied address
@@ -4793,13 +4888,7 @@ function modalCountryBlockedKeys(fieldMap) {
     if (!probe) return;
     var kindName = "";
     if ((scope.kindRadios || []).length) {
-      var checkedKinds = [];
-      scope.kindRadios.forEach(function (radio) {
-        var radioEl = null;
-        try { radioEl = document.querySelector(radio.selector); } catch (error) { /* invalid selector */ }
-        if (radioEl && radioEl.checked && checkedKinds.indexOf(radio.kind) < 0) checkedKinds.push(radio.kind);
-      });
-      if (checkedKinds.length === 1) kindName = checkedKinds[0];
+      kindName = checkedRadioKind(scope);
     } else {
       var kindText = plainWords(labelledValueText(scope.kindLabel || "", scope.kindControl || ""));
       Object.keys(scope.kinds || {}).forEach(function (name) {
@@ -4816,11 +4905,7 @@ function modalCountryBlockedKeys(fieldMap) {
     var shown = current ? String(current.textContent || current.value || "").trim() : "";
     if (!shown || /^(select|choose|please)/i.test(shown)) return;
     var candidate = crmText(fieldMap[candidateKey]);
-    var shownCountry = resolveCountry(shown, false) || resolveCountry(shown, true);
-    var candidateCountry = candidate ? (resolveCountry(candidate, false) || resolveCountry(candidate, true)) : "";
-    var agrees = Boolean(candidate) && (normalize(shown) === normalize(candidate) ||
-      (shownCountry && shownCountry === candidateCountry));
-    if (!agrees) {
+    if (!countryOptionAgrees(current, candidate)) {
       var note = candidate
         ? "The address was left empty because the form shows a different country. Select the country for the copied address and run Autofill again. If that country is unavailable, enter the address by hand."
         : "Address not filled: no country was copied or found for this address. Enter the address by hand.";
@@ -5486,6 +5571,9 @@ async function autofillPage(fieldMap, fields, followUp, rebuilt, guard) {
   // The follow-up pass reads the same CRM map, so same-address answers never see a split line.
   var crmMap = fieldMap;
   fieldMap = withDerivedKeys(fieldMap);
+  // A blank address form may take the copied country first. Everything below judges the result.
+  var countryChange = depth ? null : await replaceBlankAddressCountry(fieldMap, guard);
+  if (countryChange) fields = scanFormFields({ mode: "fill" });
   var beforeRebuilds = new Map();
   if (depth < 3 && ACTIVE_PORTAL.rebuiltBy) {
     var rebuildTargets = Object.keys(ACTIVE_PORTAL.rebuiltBy)
@@ -5498,11 +5586,17 @@ async function autofillPage(fieldMap, fields, followUp, rebuilt, guard) {
   var blockedRecordKeys = collectBlockedRecordKeys(fieldMap);
   var conflictBlockedKeys = collectConflictBlockedKeys(fieldMap, rebuilt);
   var modalCountryBlocked = modalCountryBlockedKeys(fieldMap);
+  if (countryChange && !countryChange.row) {
+    countryChange.keys.forEach(function (key) {
+      modalCountryBlocked.set(key, "Address not filled: the Country change could not be confirmed. Check the form, then select the country and run Autofill again.");
+    });
+  }
   var countryAgreementBlocked = collectCountryAgreementBlockedKeys(fieldMap);
   var passportConflict = passportPageConflicts(fieldMap);
 
   /** @type {Array<{name:string,value:string,fieldName:string,fieldLabel:string,score:number,matchReason:string}>} */
   var filled = [];
+  if (countryChange && countryChange.row) filled.push(countryChange.row);
 
   /** @type {Array<{name:string,reason:string}>} */
   var skippedEmpty = [];
@@ -5582,6 +5676,8 @@ async function autofillPage(fieldMap, fields, followUp, rebuilt, guard) {
     if (guard?.cancelled) break;
     var crmKey = entries[e][0];
     var value = entries[e][1];
+    // The country change above already answered this key, or left it held.
+    if (countryChange && crmKey === countryChange.key) continue;
 
     // Follow-up after an unsettled rebuild: rebuilt-target keys stay manual this
     // pass rather than filling against an option list whose readiness is unproven.
