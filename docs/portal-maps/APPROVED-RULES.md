@@ -1,6 +1,6 @@
 # Approved portal answer rules
 
-Approved by the operator on 2026-10-28. These rules replace selected blanket blocks, not the draft-only safety policy. They apply only to controls mapped by the active portal. They do not change CRM records or cached source fields. An existing portal value always wins.
+Approved by the operator on 2026-10-28. These rules replace selected blanket blocks, not the draft-only safety policy. They apply only to controls mapped by the active portal. They do not change CRM records or cached source fields. Existing portal values take precedence. On Trent's blank address form, Autofill can replace the preselected Country with the copied country for the selected address kind. The [Trent field map](trent.md#add-address-country-guard-issue-20) records the conditions for that exception.
 
 ## Full-coverage rule (2026-12-18)
 

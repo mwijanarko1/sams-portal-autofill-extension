@@ -27,12 +27,29 @@ Slate (Technolutions) application. All form controls carry generated UUID ids (`
 
 Generic-engine baseline (2026-12-14, first page About You): blank 10, filled 4, eligible-missed/still-blank 6.
 
-## Add Address country guard (issue #20, 2026-12-28)
+## Add Address country guard (issue #20)
 
-The Country select has no blank option and arrives preselected. When it does not match the copied
-country for the checked kind, no address part fills, because a preselected default cannot be told
-apart from a staff choice. The popup now says why: choose the student's country and Autofill again,
-or enter the address by hand when no country was copied. A live retest is still pending.
+The Country select has no blank option and arrives preselected. Rule approved 2026-12-29:
+with exactly one kind radio checked, one Autofill on a blank address form sets the copied
+country for that kind, confirms it, then fills that kind's address parts.
+
+A form counts as blank only when its own `div.header` reads `Address Information` above the
+picker, and street, city, postal code and region are each in the same form, visible,
+writable, required and empty. The title also covers other uses of the dialog, so it is not
+treated as Add-only.
+
+Every address part stays held, with the popup warning, when the form holds any address
+value, when no country was copied, when the copied country does not name exactly one
+option, or when the change cannot be confirmed. With no kind or two kinds checked, nothing
+in the address form fills. A matching country fills as before. Autofill never saves.
+
+Live Campora checks on development build `5fd4e03b`: one Autofill set Country and filled
+street, city and postcode for Permanent with the default country untouched by the operator.
+Those four values matched the copy and remained in the form after five seconds. A fresh
+Mailing form filled the same four controls from the present address. Repeating Permanent,
+switching kind on the populated form, and running with no kind selected all made zero writes.
+A form holding a street and a mismatched country also made zero writes and showed the warning.
+Fresh reopens showed no saved address rows. This build's SAMS CRM path was not tested.
 
 ## Journey / section shape
 
